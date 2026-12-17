@@ -7,7 +7,6 @@ import stat
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-ETC = Path("/etc/claude-vps")
 DATA = Path("/var/lib/claude-vps")
 STATE = ROOT / "state"
 DOMAIN = r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
@@ -99,7 +98,10 @@ def parse_env(raw, rows):
                 f"Проверьте config.env, строка {i}")
         cfg[key] = value
     require(set(cfg) == FIELDS, "Пропущены поля: " + ", ".join(sorted(FIELDS - cfg.keys())))
-    require(cfg["PANEL"] in ("omc", "cpamp"), "PANEL=omc или cpamp")
+    # Keep unattended upgrades working with the previous second-panel selection.
+    if cfg["PANEL"] == "cpamp":
+        cfg["PANEL"] = "management"
+    require(cfg["PANEL"] in ("omc", "management"), "PANEL=omc или management")
     api, panel, allow = cfg["API_DOMAIN"], cfg["PANEL_DOMAIN"], cfg["PANEL_ALLOW"]
     for domain in (api, panel):
         validate_domain(domain)
@@ -174,16 +176,8 @@ observability:
 """
 
 
-def panel_config(cfg):
+def omc_config(cfg):
     origin = "https://" + cfg["PANEL_DOMAIN"] if cfg["PANEL_DOMAIN"] else ""
-    if cfg["PANEL"] == "cpamp":
-        return json.dumps({
-            "httpAddr": "0.0.0.0:18317", "dataDir": str(DATA / "cpamp"),
-            "cpaUpstreamUrl": "http://127.0.0.1:8317",
-            "managementKeyFile": str(ETC / "management.key"),
-            "adminKeyFile": str(ETC / "admin.key"),
-            "corsOrigins": [origin] if origin else ["http://127.0.0.1:18317", "http://localhost:18317"]
-        }, indent=2) + "\n"
     return (f"OMCPA_LISTEN_ADDR=0.0.0.0:18317\nOMCPA_CPA_BASE_URL=http://127.0.0.1:8317\n"
             f"OMCPA_DATA_DIR={DATA}/omc\n"
             + (f"OMCPA_PUBLIC_URL={origin}\n" if origin else ""))

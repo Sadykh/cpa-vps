@@ -1,6 +1,8 @@
 # CLIProxyAPI на VPS с Docker Compose
 
-На одном VPS запускаются CLIProxyAPI и выбранная панель — Oh My CPA или CPA Manager Plus. По желанию можно добавить несколько выходов Xray и HTTPS через Caddy. Графическая среда и Proxmox не нужны.
+На одном VPS запускаются CLIProxyAPI и одна из двух панелей — Oh My CPA или официальная [CLI Proxy API Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center). По желанию можно добавить несколько выходов Xray и HTTPS через Caddy. Графическая среда и Proxmox не нужны.
+
+Если сервер уже настроен, перейдите к [обновлению через git pull](#обновление-на-vps-через-git-pull).
 
 ## Установка на чистый VPS
 
@@ -78,7 +80,7 @@ docker compose version
 
 При первом запуске в терминале мастер задаст вопросы, если ещё нет `config.env`.
 
-1. Выберите панель. Введите `1` для Oh My CPA или `2` для CPA Manager Plus.
+1. Выберите панель. Введите `1` для Oh My CPA или `2` для CLI Proxy API Management Center.
 2. Укажите домен API, например `api.example.org`, или нажмите Enter для доступа через SSH.
 3. Укажите отдельный домен панели, например `panel.example.org`, или нажмите Enter.
 4. Если у панели есть домен, укажите разрешённые IP или сети CIDR через запятую. Введите `-`, чтобы оставить панель доступной только по SSH.
@@ -120,7 +122,7 @@ docker compose version
 На VPS                              В сети проекта Compose
 
 127.0.0.1:8317  ─────────────────► CLIProxyAPI ◄── панель
-127.0.0.1:18317 ────────────────────────────────► OMC или CPAMP
+127.0.0.1:18317 ────────────────────────────────► OMC или Management Center
                                            │        │
                              общий localhost для CPA, панели и Xray
                                   127.0.0.1:10801 ──► Xray ──► office
@@ -168,9 +170,11 @@ ssh -N -L 127.0.0.1:18317:127.0.0.1:18317 -L 127.0.0.1:8317:127.0.0.1:8317 admin
 | Выбор в `config.env` | Страница через туннель | Ключ входа на VPS |
 |---|---|---|
 | `PANEL=omc` (по умолчанию) | [Oh My CPA](http://127.0.0.1:18317/) | `state/etc/management.key` |
-| `PANEL=cpamp` | [CPA Manager Plus](http://127.0.0.1:18317/management.html) | `state/etc/admin.key` |
+| `PANEL=management` | [Management Center](http://127.0.0.1:18317/management.html) | `state/etc/management.key` |
 
-Откройте нужный ключ командой `cat state/etc/management.key` или `cat state/etc/admin.key` в приватном терминале. **В Oh My CPA пароль входа одновременно даёт права управления CLIProxyAPI.** Храните его как административный секрет. В CPAMP используется отдельный Admin Key.
+В приватном терминале на VPS выполните `cat state/etc/management.key`. **Этот ключ даёт права управления CLIProxyAPI.** Используйте его только для администрирования.
+
+В Management Center оставьте автоматически определённый адрес подключения. Через SSH это `http://127.0.0.1:18317`, через HTTPS — `https://panel.example.org`. Панель обращается к `/v8/management/` по тому же адресу. Для входа достаточно одного туннеля на 18317. На домене API управление закрыто.
 
 Изначально учётных данных поставщиков нет. Добавьте аккаунт в панели. Запрос без клиентского ключа к `/v1/models` должен вернуть 401.
 
@@ -211,7 +215,7 @@ CLAUDE_CONFIG_DIR="$HOME/.claude-vps" claude
 
 Укажите корневой адрес API без `/v1` и завершающего слеша. Claude Code сам добавит `/v1/messages`. Домен панели и порт 18317 нужны для управления.
 
-Для `ANTHROPIC_AUTH_TOKEN` возьмите на VPS один **клиентский ключ** из списка `access.api-keys` в `state/data/cpa/config.yaml`. Вставьте только значение ключа без префикса `Bearer`. Ключи `management.key`, `admin.key` и OAuth-токены остаются на сервере.
+Для `ANTHROPIC_AUTH_TOKEN` возьмите на VPS один **клиентский ключ** из списка `access.api-keys` в `state/data/cpa/config.yaml`. Вставьте только значение ключа без префикса `Bearer`. Не используйте для Claude Code административный ключ `management.key` или OAuth-токены.
 
 На Mac или Linux откройте пользовательский файл `~/.claude/settings.json`. Он действует во всех проектах текущего профиля. Если используете отдельный профиль, выполняйте команды в терминале, где задан его `CLAUDE_CONFIG_DIR`.
 
@@ -315,11 +319,14 @@ python3 -m json.tool "$settings_file" >/dev/null
 | Где выбирать | Пример | Эффект |
 |---|---|---|
 | Oh My CPA → OAuth → новый аккаунт → «Прокси сессии» | `socks5://127.0.0.1:10801` | Обмен кода на токены через этот выход и привязка к аккаунту |
-| CPAMP → Управление учётными данными → аккаунт → Настройки → URL прокси | `socks5://127.0.0.1:10802` | Индивидуальный прокси после входа. У CPAMP 1.14.13 нет выбора SOCKS5 в форме нового OAuth |
+| Management Center → OAuth вход → Прокси для входа → Прокси для новых входов | `socks5://127.0.0.1:10802` | Прокси для серверной части OAuth. Укажите его до начала входа |
+| Management Center → Файлы аутентификации → нужный аккаунт → URL прокси | `socks5://127.0.0.1:10802` | Постоянный прокси для запросов аккаунта. Задайте его отдельно после входа |
 | `CPA_PROXY=office` в `config.env` | Имя из JSON | Глобальный `requests.proxy-url` в CPA для запросов без переопределения |
-| `PANEL_PROXY=second` в `config.env` | Имя из JSON | `HTTP_PROXY` и `HTTPS_PROXY` для запросов самой панели, которые учитывают переменные окружения. Связь с CPA остаётся локальной |
+| `PANEL_PROXY=second` в `config.env` | Имя из JSON | `HTTP_PROXY` и `HTTPS_PROXY` для собственных запросов Oh My CPA. Связь с CPA остаётся локальной |
 
-Пустой `CPA_PROXY=` оставляет управление глобальным прокси в UI. На чистой установке он пуст. Чтобы сбросить значение, укажите `CPA_PROXY=direct` и выполните `deploy`. При непустом параметре команды `deploy` и `proxy` синхронизируют только это поле через Management API v8. При конфликте версии файла команда завершится с ошибкой. Пустой `PANEL_PROXY=` убирает переменные прокси из контейнера панели. В [сетевых настройках OMC](https://github.com/WizisCool/oh-my-cpa/blob/v0.4.32/docs/operate/updates.md#L134-L152) оставьте режим окружения, если используете `PANEL_PROXY`. Явный выбор сетевого прокси в OMC может изменить и глобальную настройку CPA.
+Пустой `CPA_PROXY=` оставляет управление глобальным прокси в UI. На чистой установке он пуст. Чтобы сбросить значение, укажите `CPA_PROXY=direct` и выполните `deploy`. При непустом параметре команды `deploy` и `proxy` синхронизируют только это поле через Management API v8. При конфликте версии файла команда завершится с ошибкой.
+
+`PANEL_PROXY` действует только в Oh My CPA. В [сетевых настройках OMC](https://github.com/WizisCool/oh-my-cpa/blob/v0.4.32/docs/operate/updates.md#L134-L152) оставьте режим окружения, если используете `PANEL_PROXY`. Явный выбор сетевого прокси в OMC может изменить и глобальную настройку CPA. Для Management Center оставьте `PANEL_PROXY=` пустым.
 
 **Браузер использует сеть компьютера, на котором открыта ссылка авторизации.** Выбранный SOCKS5 применяется к серверной части OAuth согласно возможностям панели. Если браузер вернулся на недоступный адрес localhost, скопируйте полный URL возврата в форму панели, если она поддерживает ручной ввод. Локальный SSH-туннель к порту OAuth на VPS не достигнет контейнера. Не публикуйте callback-порты или SOCKS5 ради авторизации. Не отправляйте ссылки OAuth, коды и ключи в чат или логи.
 
@@ -328,7 +335,7 @@ python3 -m json.tool "$settings_file" >/dev/null
 Можно публиковать только API, только панель или оба сервиса. Создайте DNS-записи для нужных доменов непосредственно на адрес VPS. Проверьте IPv6, если используете AAAA. Разрешите входящие TCP 80 и 443 и сохраните доступ по SSH. Замените примеры на свои значения в [config.env](config.env.example).
 
 ```ini
-PANEL=omc
+PANEL=management
 API_DOMAIN=api.example.org
 PANEL_DOMAIN=panel.example.org
 PANEL_ALLOW=198.51.100.15/32,2001:db8:1234::5/128
@@ -338,14 +345,51 @@ PANEL_PROXY=
 
 Для доступа к панели только через SSH очистите одновременно `PANEL_DOMAIN` и `PANEL_ALLOW`. Поддерживаются одиночные IP и CIDR через запятую, IPv4 от /16 и IPv6 от /48. Используйте максимально узкий диапазон. [Caddy проверяет адрес непосредственного клиента](https://caddyserver.com/docs/caddyfile/matchers#remote-ip). Схема предполагает прямой доступ к VPS без внешнего CDN.
 
-Выполните `./deploy.sh deploy`. Сертификаты выдаются асинхронно. Для OMC откройте `https://panel.example.org/`, для CPAMP — `https://panel.example.org/management.html`. При включённом HTTPS у OMC используются защищённые cookie. Для штатного входа используйте настроенный HTTPS-домен.
+Выполните `./deploy.sh deploy`. Сертификаты выдаются асинхронно. Для OMC откройте `https://panel.example.org/`, для Management Center — `https://panel.example.org/management.html`. При включённом HTTPS у OMC используются защищённые cookie. Для штатного входа используйте настроенный HTTPS-домен.
 
 На API-домене открыты только `GET /v1/models` и `POST` к `/v1/messages`, `/v1/messages/count_tokens`, `/v1/chat/completions`, `/v1/responses`. Все остальные пути возвращают 404. При необходимости дополнительных маршрутов измените список в [settings.py](settings.py). После выдачи сертификатов проверьте доступ извне, подставив свои домены. Для отсутствующего домена укажите `-`. Второй запуск предназначен для IP вне разрешённого списка.
 
 ```bash
-./verify-public.sh api.example.org panel.example.org omc allowed
-./verify-public.sh api.example.org panel.example.org omc blocked
+# Для Oh My CPA замените management на omc.
+./verify-public.sh api.example.org panel.example.org management allowed
+./verify-public.sh api.example.org panel.example.org management blocked
 ```
+
+## Обновление на VPS через git pull
+
+Подключитесь по SSH под тем же пользователем, который устанавливал проект. Работайте в существующем каталоге установки. Перед обновлением сохраните [резервную копию настроек и данных](#изменения-и-резервные-копии).
+
+```bash
+cd /root/automation-vps
+git status --short --branch
+git rev-parse --short HEAD
+```
+
+Убедитесь, что выбрана ветка `master`, и запишите хеш текущего коммита на случай отката. Если вы меняли файлы из репозитория, проверьте правки через `git diff` и сохраните их перед обновлением. Рабочие `config.env`, `outbounds.json` и `state/` исключены из Git. В них хранятся настройки панели, домены, выходы Xray, ключи, OAuth-аккаунты и база Oh My CPA.
+
+**При обновлении с CPAMP** значение `PANEL=cpamp` автоматически выбирает Management Center. Команда `deploy` удалит старый контейнер панели, сохранив `state/data/cpamp/`, ключи и аккаунты CLIProxyAPI. История CPAMP в новую панель не переносится. Автоматического отката к CPAMP нет. При следующем запуске мастера с выбором `2` в `config.env` запишется `PANEL=management`.
+
+Адрес `/management.html` останется прежним. Для входа используйте `state/etc/management.key`. Старый `state/etc/admin.key` для Management Center не подходит.
+
+Получите изменения и примените их с сохранёнными настройками. Команды соединены через `&&`, поэтому при ошибке следующий шаг не запустится.
+
+```bash
+git pull --ff-only origin master &&
+  ./deploy.sh plan &&
+  ./deploy.sh deploy --non-interactive &&
+  ./deploy.sh status &&
+  ./deploy.sh verify
+```
+
+[`git pull --ff-only`](https://git-scm.com/docs/git-pull) обновляет файлы репозитория и останавливается, если истории веток разошлись. Если изменился только README, повторно запускать `deploy` необязательно.
+
+`deploy` собирает недостающие образы и применяет конфигурацию через Compose. Версии CLIProxyAPI, выбранной панели, Xray и Caddy берутся из [releases.json](releases.json). Новые релизы этих программ попадут на VPS, когда их версии обновятся в репозитории. Docker Engine и плагин Compose обновляются отдельно через пакетный менеджер VPS.
+
+Для обычного обновления запускать `./deploy.sh down` заранее не нужно. При пересоздании контейнеров возможен краткий перерыв в работе.
+
+После обновления проверьте, что у контейнеров статус `healthy`, а `verify` вывел `OK`. Если поменялись адрес API или ключ, обновите [локальный профиль Claude Code](#скачать-готовый-settingsjson) из заново созданного `state/claude/settings.json`.
+
+**Если обновление прервалось**, проверьте `git status`, `./deploy.sh status` и `./deploy.sh logs`. После устранения причины повторите `./deploy.sh deploy --non-interactive` и `./deploy.sh verify`. При возврате к предыдущему коммиту учитывайте, что Git не восстанавливает базы и токены. Если новая версия изменила формат данных, понадобится копия, сделанная до обновления.
 
 ## Обслуживание
 
@@ -368,7 +412,9 @@ PANEL_PROXY=
 
 Запустите `./deploy.sh deploy --interactive`, выберите другую панель и нажмите Enter на остальных вопросах. Также можно изменить `PANEL` в `config.env` и запустить `./deploy.sh deploy`.
 
-Скрипт удаляет контейнер прежней панели перед запуском новой. Обе используют порт 18317 по очереди. Не активируйте одновременно оба профиля вручную. Аккаунты, ключи клиентов и конфигурация CPA сохраняются. История и настройки панелей хранятся отдельно, [автоматического переноса истории нет](https://github.com/WizisCool/oh-my-cpa/blob/v0.4.32/docs/install/standalone.md#other-management-panels). При возврате к предыдущей панели её база используется снова.
+Скрипт удаляет контейнер прежней панели перед запуском новой. Обе используют порт 18317 по очереди. Не активируйте одновременно оба профиля вручную. Аккаунты, ключи клиентов и конфигурация CPA сохраняются. При возврате к Oh My CPA снова используется её база. [История Oh My CPA](https://github.com/WizisCool/oh-my-cpa/blob/v0.4.32/docs/install/standalone.md#other-management-panels) в Management Center не переносится.
+
+В профиле `management` отдельный контейнер Caddy раздаёт `management.html` и передаёт запросы к `/v8/management/*` и `GET /v1/models` в CLIProxyAPI. Это работает и без доменов. Панели не нужны собственная база и файл с ключом внутри контейнера. Встроенную раздачу панели в CPA оставьте отключённой (`management.disable-control-panel: true`).
 
 Установщик создаёт `state/data/cpa/config.yaml` один раз. Внутри Docker CPA слушает `0.0.0.0:8317`, панель слушает `0.0.0.0:18317`. Compose публикует эти порты только на `127.0.0.1` VPS. Панель подключается к Management API на общем localhost, `management.allow-remote` остаётся выключенным. Сохраните эти параметры, `management.secret-key` и `oauth.auth-dir` при редактировании конфигурации. Статистика использования включена, отладка и журналирование запросов выключены.
 
@@ -383,15 +429,17 @@ PANEL_PROXY=
 | `state/etc/` | Служебные ключи и конфигурации. Сохраните `omc.key` для расшифровки данных OMC |
 | `state/claude/settings.json` | Настройки Claude Code с клиентским ключом. Файл можно сгенерировать заново |
 | `state/data/cpa/` | Рабочий `config.yaml` и `auth/` с токенами OAuth |
-| `state/data/omc/` и `state/data/cpamp/` | Данные каждой панели, включая SQLite |
+| `state/data/omc/` | База SQLite и другие данные Oh My CPA |
 | `state/data/caddy/` | Сертификаты и данные Caddy |
-| `build/` | Восстанавливаемый кэш проверенных исполняемых файлов |
+| `build/` | Восстанавливаемый кэш проверенных программ и `management.html` |
 
-При запуске от root контейнеры работают с UID/GID `10001:10001`. Для обычного пользователя используется его UID/GID. Конфигурации и ключи передаются через файловые монтирования. Образы собираются только из выбранной программы, скрипта проверок и базового `python:3.14.7-slim`. [.dockerignore](.dockerignore) исключает из контекста сборки входные файлы, базы и ключи.
+При запуске от root контейнеры работают с UID/GID `10001:10001`. Для обычного пользователя используется его UID/GID. Образы собираются на базе `python:3.14.7-slim`. Рабочие конфигурации и ключи передаются через файловые монтирования. [.dockerignore](.dockerignore) исключает из контекста сборки входные файлы, базы и ключи.
 
 ### Версии и тесты
 
-В [releases.json](releases.json) закреплены [CLIProxyAPI 8.1.27](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.27), [CPAMP 1.14.13](https://github.com/cpamp-hq/cpamp/releases/tag/v1.14.13), [Oh My CPA 0.4.32](https://github.com/WizisCool/oh-my-cpa/releases/tag/v0.4.32), [Xray 26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) и [Caddy 2.11.9](https://github.com/caddyserver/caddy/releases/tag/v2.11.9). Проверяются SHA-256 архива и программы. Для установки без загрузки с GitHub можно заранее положить нужные архивы в `downloads/` под исходными именами. Обновляйте версии и проверенные хеши вместе. Тег локального образа вычисляется из хеша программы, Dockerfile и скрипта проверок. После смены версий выполните `./deploy.sh deploy`.
+В [releases.json](releases.json) закреплены [CLIProxyAPI 8.1.27](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.27), [Management Center 1.29.8](https://github.com/router-for-me/Cli-Proxy-API-Management-Center/releases/tag/v1.29.8), [Oh My CPA 0.4.32](https://github.com/WizisCool/oh-my-cpa/releases/tag/v0.4.32), [Xray 26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9) и [Caddy 2.11.9](https://github.com/caddyserver/caddy/releases/tag/v2.11.9). Установщик проверяет SHA-256 архивов, программ и HTML-файла.
+
+Для установки без загрузки с GitHub заранее положите нужные архивы в `downloads/` под исходными именами. Для Management Center нужны `downloads/management.html` и архив Caddy под архитектуру VPS даже при работе только через SSH. Обновляйте версии и проверенные хеши вместе. Тег образа зависит от программы, Dockerfile и скрипта проверок. Для Management Center также учитываются HTML-файл и [management.Caddyfile](management.Caddyfile). После смены версий выполните `./deploy.sh deploy`.
 
 ```bash
 python3 -B -m unittest discover -s tests -v

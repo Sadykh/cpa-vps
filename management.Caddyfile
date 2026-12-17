@@ -1,0 +1,40 @@
+{
+    admin off
+    auto_https off
+}
+
+http://:18317 {
+    header {
+        Cache-Control "no-store"
+        Referrer-Policy "no-referrer"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+    }
+
+    @ui path / /management.html
+    handle @ui {
+        rewrite * /management.html
+        file_server {
+            root /srv
+        }
+    }
+
+    # The browser supplies its own key. CPA must see a loopback connection.
+    @models {
+        method GET
+        path /v1/models
+    }
+    handle @models {
+        reverse_proxy 127.0.0.1:8317
+    }
+    handle /v8/management/* {
+        reverse_proxy 127.0.0.1:8317 {
+            header_up -X-Forwarded-For
+            header_up -X-Real-IP
+            header_up -Forwarded
+        }
+    }
+    handle {
+        respond 404
+    }
+}

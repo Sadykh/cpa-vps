@@ -95,3 +95,6 @@ class BinaryTests(unittest.TestCase):
             path.write_text(settings.caddy(cfg))
             subprocess.run([CADDY, "validate", "--config", path, "--adapter", "caddyfile"],
                            cwd=work, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            subprocess.run([CADDY, "validate", "--config", settings.ROOT / "management.Caddyfile",
+                            "--adapter", "caddyfile"], cwd=work, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)

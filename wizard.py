@@ -4,14 +4,14 @@ from settings import panel_allow, parse_env, require, validate_domain
 
 def choose_panel(current):
     print("  1. Oh My CPA (omc)")
-    print("  2. CPA Manager Plus (cpamp)")
+    print("  2. CLI Proxy API Management Center (management)")
     default = "1" if current == "omc" else "2"
     while True:
         choice = input(f"Какую панель установить? [{default}] ").strip().lower() or default
         if choice in ("1", "omc"):
             return "omc"
-        if choice in ("2", "cpamp"):
-            return "cpamp"
+        if choice in ("2", "management"):
+            return "management"
         print("Выберите 1 или 2.")
 
 
@@ -59,7 +59,7 @@ def configure(raw, rows):
     lines = []
     for line in raw.splitlines(keepends=True):
         key = line.partition("=")[0]
-        if key in values and values[key] != cfg[key]:
+        if key in values and (values[key] != cfg[key] or key == "PANEL"):
             line = f"{key}={values[key]}" + ("\n" if line.endswith("\n") else "")
         lines.append(line)
     result = "".join(lines)

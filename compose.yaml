@@ -21,14 +21,6 @@ x-health: &health
   timeout: 5s
   retries: 3
 
-x-panel-env: &panel-env
-  HTTP_PROXY: "${CVPS_PANEL_PROXY:-}"
-  HTTPS_PROXY: "${CVPS_PANEL_PROXY:-}"
-  NO_PROXY: "localhost,127.0.0.1,::1"
-  http_proxy: "${CVPS_PANEL_PROXY:-}"
-  https_proxy: "${CVPS_PANEL_PROXY:-}"
-  no_proxy: "localhost,127.0.0.1,::1"
-
 services:
   cpa:
     <<: *common
@@ -67,31 +59,22 @@ services:
       - ./state/etc/xray.json:/etc/claude-vps/xray.json:ro
     command: ["run", "-config", "/etc/claude-vps/xray.json"]
 
-  cpamp:
+  management:
     <<: *common
-    profiles: [cpamp]
+    profiles: [management]
     network_mode: service:cpa
     depends_on:
       cpa: {condition: service_healthy}
-    image: "${COMPOSE_PROJECT_NAME}-cpamp:${CVPS_CPAMP:-local}"
+    image: "${COMPOSE_PROJECT_NAME}-management:${CVPS_MANAGEMENT:-local}"
     build:
       context: .
-      args: {ROLE: cpamp}
+      target: management
+      args: {ROLE: caddy}
     healthcheck:
       <<: *health
-      test: ["CMD", "python3", "/opt/checks.py", "cpamp"]
-    working_dir: /var/lib/claude-vps/cpamp
+      test: ["CMD", "python3", "/opt/checks.py", "management"]
     environment:
-      <<: *panel-env
-      HOME: /var/lib/claude-vps/cpamp
-      CPA_MANAGER_CONFIG: /etc/claude-vps/cpamp.json
-    labels:
-      cvps.config: "${CVPS_PANEL_CONFIG:-}"
-    volumes:
-      - ./state/data/cpamp:/var/lib/claude-vps/cpamp
-      - ./state/etc/cpamp.json:/etc/claude-vps/cpamp.json:ro
-      - ./state/etc/management.key:/etc/claude-vps/management.key:ro
-      - ./state/etc/admin.key:/etc/claude-vps/admin.key:ro
+      HOME: /tmp
 
   omc:
     <<: *common
@@ -108,7 +91,12 @@ services:
       test: ["CMD", "python3", "/opt/checks.py", "omc"]
     working_dir: /var/lib/claude-vps/omc
     environment:
-      <<: *panel-env
+      HTTP_PROXY: "${CVPS_PANEL_PROXY:-}"
+      HTTPS_PROXY: "${CVPS_PANEL_PROXY:-}"
+      NO_PROXY: "localhost,127.0.0.1,::1"
+      http_proxy: "${CVPS_PANEL_PROXY:-}"
+      https_proxy: "${CVPS_PANEL_PROXY:-}"
+      no_proxy: "localhost,127.0.0.1,::1"
       HOME: /var/lib/claude-vps/omc
       OMCPA_ENV_FILE: /etc/claude-vps/omc.env
     labels:

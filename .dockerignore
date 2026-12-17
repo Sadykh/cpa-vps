@@ -4,3 +4,5 @@
 !build/
 !build/*/
 !build/*/app
+!build/management/management.html
+!management.Caddyfile

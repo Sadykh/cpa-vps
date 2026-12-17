@@ -27,19 +27,9 @@
       "binary_sha256": "c2d1e66a130556d32089adcf38202fcb6f9027e41fb456cc2cda9a5fabdc093a"
     }
   },
-  "cpamp": {
-    "amd64": {
-      "url": "https://github.com/cpamp-hq/cpamp/releases/download/v1.14.13/cpa-manager-plus_v1.14.13_linux_amd64.tar.gz",
-      "sha256": "94adcb75b118f50aae28d6da0e161b5f0307cfbfd99e151cd59f6f4037185139",
-      "member": "cpa-manager-plus_v1.14.13_linux_amd64/cpa-manager-plus",
-      "binary_sha256": "4f1a6f1f9bd87e6fe7b51f2ac48b2af16bc287904ee448624a5dcd84bd6f82fa"
-    },
-    "arm64": {
-      "url": "https://github.com/cpamp-hq/cpamp/releases/download/v1.14.13/cpa-manager-plus_v1.14.13_linux_arm64.tar.gz",
-      "sha256": "d3916be0a0613cf03d9411e90149b7f5f19ca79864fa0f0c0516cef39715bb84",
-      "member": "cpa-manager-plus_v1.14.13_linux_arm64/cpa-manager-plus",
-      "binary_sha256": "856ce20ff60949d0d472ce3a904e3f46f374d17a3c3327405112449cd9cf8ffb"
-    }
+  "management": {
+    "url": "https://github.com/router-for-me/Cli-Proxy-API-Management-Center/releases/download/v1.29.8/management.html",
+    "sha256": "23a5c358055c0b9b7b1e80111d9e41c12de9aaa6017de4d0ecbccfb5c8ba8a56"
   },
   "omc": {
     "amd64": {

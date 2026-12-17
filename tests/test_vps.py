@@ -55,7 +55,7 @@ class WizardTests(unittest.TestCase):
 
     def test_first_deploy_and_repeat(self):
         run = self.cli("deploy", answers=["2", "API.EXAMPLE.ORG", ""])
-        run.assert_called_once_with(cfg(PANEL="cpamp", API_DOMAIN="api.example.org"), [])
+        run.assert_called_once_with(cfg(PANEL="management", API_DOMAIN="api.example.org"), [])
         self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.outbounds.stat().st_mode & 0o777, 0o600)
         repeat = self.cli("deploy")
@@ -64,9 +64,9 @@ class WizardTests(unittest.TestCase):
         changed.assert_called_once_with(cfg(), [])
 
     def test_domains_and_ip_reprompt(self):
-        self.cli("init", answers=["3", "cpamp", "https://a.test", "a.test", "a.test", "b.test",
+        self.cli("init", answers=["3", "management", "https://a.test", "a.test", "a.test", "b.test",
                                   "", "bad", "0.0.0.0/0", "192.0.2.1, 2001:db8::1"])
-        self.assertEqual(s.load(), (cfg(PANEL="cpamp", API_DOMAIN="a.test", PANEL_DOMAIN="b.test",
+        self.assertEqual(s.load(), (cfg(PANEL="management", API_DOMAIN="a.test", PANEL_DOMAIN="b.test",
                                         PANEL_ALLOW="192.0.2.1,2001:db8::1"), []))
 
     def test_reconfigure_preserves_proxies_and_comments(self):
@@ -78,7 +78,7 @@ class WizardTests(unittest.TestCase):
         self.cli("init", "--interactive", answers=["", "", "", ""])
         self.assertEqual(self.config.read_text(), before)
         self.cli("init", "--interactive", answers=["2", "", "-"])
-        self.assertEqual(s.load(), (cfg(PANEL="cpamp", CPA_PROXY="one", PANEL_PROXY="two"), ROWS))
+        self.assertEqual(s.load(), (cfg(PANEL="management", CPA_PROXY="one", PANEL_PROXY="two"), ROWS))
         self.assertTrue(self.config.read_text().endswith("# Custom\n"))
 
     def test_cancel_does_not_save_partial_settings(self):
@@ -96,7 +96,14 @@ class WizardTests(unittest.TestCase):
         self.assertEqual(self.config.read_text(), DEFAULT)
         self.cli("deploy", "--non-interactive").assert_called_once_with(cfg(), [])
         self.cli("init", "--interactive", tty=False, answers=["2", "", "ui.test", "-"])
-        self.assertEqual(s.load(), (cfg(PANEL="cpamp"), []))
+        self.assertEqual(s.load(), (cfg(PANEL="management"), []))
+
+    def test_existing_second_panel(self):
+        self.cli("init", "--non-interactive")
+        self.config.write_text(DEFAULT.replace("PANEL=omc", "PANEL=cpamp"))
+        self.cli("deploy", "--non-interactive").assert_called_once_with(cfg(PANEL="management"), [])
+        self.cli("init", "--interactive", answers=["", "", ""])
+        self.assertIn("PANEL=management\n", self.config.read_text())
 
 
 class ClaudeSettingsTests(unittest.TestCase):
@@ -186,20 +193,40 @@ class SettingsTests(unittest.TestCase):
         self.assertNotIn(":8317", s.caddy(cfg(PANEL_DOMAIN="p.test", PANEL_ALLOW="192.0.2.1")))
 
     def test_panel_selection(self):
-        cp = json.loads(s.panel_config(cfg(PANEL="cpamp")))
-        self.assertEqual(cp["httpAddr"], "0.0.0.0:18317")
-        self.assertEqual(cp["cpaUpstreamUrl"], "http://127.0.0.1:8317")
-        omc = s.panel_config(cfg(PANEL_DOMAIN="p.test", PANEL_ALLOW="192.0.2.1"))
+        self.assertEqual(deploy.rendered(cfg(PANEL="management"), []), {})
+        omc = s.omc_config(cfg(PANEL_DOMAIN="p.test", PANEL_ALLOW="192.0.2.1"))
         self.assertIn("OMCPA_LISTEN_ADDR=0.0.0.0:18317", omc)
         self.assertIn("OMCPA_PUBLIC_URL=https://p.test", omc)
-        for role in ("omc", "cpamp"):
+        for role in ("omc", "management"):
             panel = cfg(PANEL=role, PANEL_PROXY="two")
             env = deploy.environment(panel, ROWS, {}, "amd64")
-            self.assertEqual(env["CVPS_PANEL_PROXY"], s.urls(ROWS)["two"])
+            self.assertEqual(env.get("CVPS_PANEL_PROXY"), s.urls(ROWS)["two"] if role == "omc" else None)
             self.assertEqual(env["COMPOSE_PROFILES"], role + ",xray")
             self.assertEqual(deploy.services(panel, []), ["cpa", role])
         self.assertEqual(deploy.services(cfg(API_DOMAIN="api.test"), ROWS),
                          ["cpa", "omc", "xray", "caddy"])
+
+    def test_management_center_checks_html_and_v8(self):
+        with patch("checks.request") as request:
+            page = (200, b'<title>CLI Proxy API Management Center</title>', None)
+            request.side_effect = [page, (200, b'{"server":{"port":8317}}', None)]
+            self.assertTrue(checks.panel_ready("management", "test-token"))
+            self.assertEqual(request.call_args_list[0].args, (18317, "/management.html"))
+            self.assertEqual(request.call_args_list[1].args, (18317, "/v8/management/config", "test-token"))
+            request.side_effect = [page, (403, b'', None)]
+            self.assertFalse(checks.panel_ready("management", "test-token"))
+
+    def test_legacy_cleanup_scoped_to_project(self):
+        labels = {"com.docker.compose.project": "other", "com.docker.compose.service": "cpamp"}
+        items = {"cpamp": {"Config": {"Labels": labels}, "Id": "previous-panel"}}
+        with patch("host.run") as run, patch("builtins.print"):
+            with self.assertRaises(ValueError):
+                deploy.remove_legacy_panel(items)
+            run.assert_not_called()
+            labels["com.docker.compose.project"] = host.PROJECT
+            deploy.remove_legacy_panel(items)
+            self.assertEqual([call.args for call in run.call_args_list],
+                             [("docker", "stop", "previous-panel"), ("docker", "rm", "previous-panel")])
 
     def test_multiple_outbounds(self):
         rows = s.parse_outbounds(json.dumps(ROWS))
@@ -297,8 +324,7 @@ class SettingsTests(unittest.TestCase):
     def test_no_key_regeneration_over_existing_data(self):
         with tempfile.TemporaryDirectory() as work, patch.object(host, "DATA", Path(work)), \
                 patch.object(host, "ETC", Path(work)):
-            for name, db in [("management.key", "cpa/config.yaml"), ("omc.key", "omc/oh-my-cpa.db"),
-                             ("admin.key", "cpamp/usage.sqlite")]:
+            for name, db in [("management.key", "cpa/config.yaml"), ("omc.key", "omc/oh-my-cpa.db")]:
                 path = Path(work) / db
                 path.parent.mkdir()
                 path.touch()
@@ -318,7 +344,7 @@ class SettingsTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("docker"), "Docker CLI is not installed")
     def test_compose_profiles(self):
-        for role in ("omc", "cpamp"):
+        for role in ("omc", "management"):
             for extra in ("", ",xray,https"):
                 command = ["docker", "compose", "-p", "cvps-test", "-f", "compose.yaml",
                            "--env-file", os.devnull, "config", "--format", "json"]
@@ -334,12 +360,46 @@ class SettingsTests(unittest.TestCase):
                         self.assertEqual(service["network_mode"], "service:cpa")
                 self.assertEqual({(p["host_ip"], p["published"]) for p in services["cpa"]["ports"]},
                                  {("127.0.0.1", "8317"), ("127.0.0.1", "18317")})
-                self.assertEqual(services[role]["environment"]["HTTPS_PROXY"], s.urls(ROWS)["one"])
-                self.assertIn("127.0.0.1", services[role]["environment"]["NO_PROXY"])
+                if role == "management":
+                    self.assertNotIn("volumes", services[role])
+                    self.assertNotIn("HTTPS_PROXY", services[role]["environment"])
+                    self.assertEqual(services[role]["build"]["target"], "management")
+                    self.assertEqual(services[role]["build"]["args"]["ROLE"], "caddy")
+                else:
+                    self.assertEqual(services[role]["environment"]["HTTPS_PROXY"], s.urls(ROWS)["one"])
+                    self.assertIn("127.0.0.1", services[role]["environment"]["NO_PROXY"])
+
+    def test_management_offline_download(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(host, "ROOT", Path(work)):
+            root = Path(work)
+            caddy = root / "build/caddy/app"
+            caddy.parent.mkdir(parents=True)
+            caddy.write_bytes(b"test-caddy")
+            page = root / "downloads/management.html"
+            page.parent.mkdir()
+            page.write_bytes(b"test-ui")
+            pins = json.loads((s.ROOT / "releases.json").read_text())
+            pins["caddy"]["amd64"]["binary_sha256"] = host.digest(caddy)
+            pins["management"]["sha256"] = host.digest(page)
+            (root / "releases.json").write_text(json.dumps(pins))
+            target = root / "build/management/management.html"
+            with patch("host.run") as run:
+                page.write_bytes(b"invalid")
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    host.install("management", "amd64")
+                self.assertFalse(target.exists())
+                page.write_bytes(b"test-ui")
+                host.install("management", "amd64")
+                self.assertEqual(target.read_bytes(), page.read_bytes())
+                self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+                run.assert_not_called()
 
     def test_pins(self):
         pins = json.loads((s.ROOT / "releases.json").read_text())
-        self.assertEqual(set(pins), {"cpamp", "omc", "cpa", "xray", "caddy"})
+        self.assertEqual(set(pins), {"management", "omc", "cpa", "xray", "caddy"})
+        center = pins.pop("management")
+        self.assertRegex(center["url"], r"^https://github\.com/router-for-me/Cli-Proxy-API-Management-Center/releases/download/v[\d.]+/management\.html$")
+        self.assertRegex(center["sha256"], "^[a-f0-9]{64}$")
         for versions in pins.values():
             self.assertEqual(set(versions), {"amd64", "arm64"})
             for item in versions.values():

@@ -106,10 +106,13 @@ def client_key(management):
     return key
 
 
-def panel_ready(role, admin):
-    if role == "cpamp":
-        return (request(PANEL_PORT, "/health")[0] == 200
-                and request(PANEL_PORT, "/v0/management/config", admin)[0] == 200)
+def panel_ready(role, management):
+    if role == "management":
+        status, page, _ = request(PANEL_PORT, "/management.html")
+        if status != 200 or b"CLI Proxy API Management Center" not in page:
+            return False
+        status, data, _ = request(PANEL_PORT, MANAGEMENT, management)
+        return status == 200 and json.loads(data).get("server", {}).get("port") == CPA_PORT
     status, data, _ = request(PANEL_PORT, "/api/healthz")
     return status == 200 and json.loads(data).get("cpa_connected") is True
 
@@ -153,9 +156,16 @@ def main(command):
     if command == "cpa":
         require(request(CPA_PORT, "/healthz")[0] == 200, "CPA")
         return
-    if command in ("cpamp", "omc"):
-        route = "/health" if command == "cpamp" else "/api/healthz"
-        require(request(PANEL_PORT, route)[0] == 200, "Панель")
+    if command == "management":
+        conn = http.client.HTTPConnection("127.0.0.1", PANEL_PORT, timeout=4)
+        try:
+            conn.request("HEAD", "/management.html")
+            require(conn.getresponse().status == 200, "Management Center")
+        finally:
+            conn.close()
+        return
+    if command == "omc":
+        require(request(PANEL_PORT, "/api/healthz")[0] == 200, "Oh My CPA")
         return
     if command == "xray":
         config = json.loads(Path("/etc/claude-vps/xray.json").read_text())
@@ -185,7 +195,7 @@ def main(command):
         require(not failed, "Ошибка проверки: " + ", ".join(failed))
         return
     wait("CLIProxyAPI", lambda: cpa_config(params["management"]), 10)
-    wait("подключение панели к CPA", lambda: panel_ready(params["role"], params["admin"]), 45)
+    wait("подключение панели к CPA", lambda: panel_ready(params["role"], params["management"]), 45)
     configure_proxy(params["target"], params["management"], command == "apply")
 
 

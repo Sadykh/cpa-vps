@@ -11,7 +11,7 @@ import uuid
 import host
 import wizard
 from host import DATA, ENV, ETC, compose
-from settings import (ROOT, STATE, caddy, claude_settings, initial_cpa, load, panel_config,
+from settings import (ROOT, STATE, caddy, claude_settings, initial_cpa, load, omc_config,
                       parse_outbounds, private, require, urls, xray)
 
 APPLIED = STATE / "applied.json"
@@ -39,11 +39,14 @@ def init(interactive=False):
 
 
 def plan(cfg, rows):
-    print("Панель:", "Oh My CPA" if cfg["PANEL"] == "omc" else "CPA Manager Plus")
-    print("API: http://127.0.0.1:8317     UI: http://127.0.0.1:18317")
-    for field in ("API_DOMAIN", "PANEL_DOMAIN"):
-        if cfg[field]:
-            print(f"{field}: https://{cfg[field]}")
+    omc = cfg["PANEL"] == "omc"
+    print("Панель:", "Oh My CPA" if omc else "CLI Proxy API Management Center")
+    page = "/" if omc else "/management.html"
+    print("API: http://127.0.0.1:8317     UI: http://127.0.0.1:18317" + page)
+    if cfg["API_DOMAIN"]:
+        print("API_DOMAIN: https://" + cfg["API_DOMAIN"])
+    if cfg["PANEL_DOMAIN"]:
+        print("PANEL_DOMAIN: https://" + cfg["PANEL_DOMAIN"] + page)
     if not rows:
         print("Xray выключен.")
     else:
@@ -51,7 +54,10 @@ def plan(cfg, rows):
     for name, url in urls(rows).items():
         print(f"{name:20} {url}")
     print("CPA_PROXY:", cfg["CPA_PROXY"] or "из настроек CPA")
-    print("PANEL_PROXY:", cfg["PANEL_PROXY"] or "не задан")
+    if omc:
+        print("PANEL_PROXY:", cfg["PANEL_PROXY"] or "не задан")
+    elif cfg["PANEL_PROXY"]:
+        print("PANEL_PROXY применяется только к Oh My CPA. В Management Center выберите прокси для входа в OAuth.")
 
 
 def services(cfg, rows):
@@ -67,7 +73,7 @@ def prepare(cfg, rows):
     host.directory(ETC)
     host.directory(DATA)
     for role in services(cfg, rows):
-        if role != "xray":
+        if role not in ("xray", "management"):
             host.directory(DATA / role, service=True)
     host.directory(DATA / "cpa/auth", service=True)
     management = host.key("management.key")
@@ -78,20 +84,17 @@ def prepare(cfg, rows):
         seed = initial_cpa(uuid.uuid4(), management, secrets.token_hex(32),
                            urls(rows).get(cfg["CPA_PROXY"], ""))
         host.atomic(path, seed, service=True)
-    if cfg["PANEL"] == "cpamp":
-        host.key("admin.key")
-    else:
+    if cfg["PANEL"] == "omc":
         host.key("omc.key")
 
 
 def rendered(cfg, rows):
-    panel = panel_config(cfg)
-    if cfg["PANEL"] == "cpamp":
-        files = {ETC / "cpamp.json": panel}
-    else:
+    files = {}
+    if cfg["PANEL"] == "omc":
+        panel = omc_config(cfg)
         panel += f"OMCPA_CPA_MANAGEMENT_KEY={(ETC / 'management.key').read_text().strip()}\n"
         panel += f"OMCPA_MASTER_KEY={(ETC / 'omc.key').read_text().strip()}\n"
-        files = {ETC / "omc.env": panel}
+        files[ETC / "omc.env"] = panel
     if rows:
         files[ETC / "xray.json"] = json.dumps(xray(rows), indent=2, allow_nan=False) + "\n"
     if caddy(cfg):
@@ -103,7 +106,9 @@ def environment(cfg, rows, files, arch):
     roles = services(cfg, rows)
     profiles = ["https" if role == "caddy" else role for role in roles if role != "cpa"]
     values = {"COMPOSE_PROJECT_NAME": host.PROJECT, "COMPOSE_PROFILES": ",".join(profiles),
-              "CVPS_USER": host.USER, "CVPS_PANEL_PROXY": urls(rows).get(cfg["PANEL_PROXY"], "")}
+              "CVPS_USER": host.USER}
+    if cfg["PANEL"] == "omc":
+        values["CVPS_PANEL_PROXY"] = urls(rows).get(cfg["PANEL_PROXY"], "")
     for role in roles:
         values["CVPS_" + role.upper()] = host.image_tag(role, arch)
     # Compose doesn't track edits of a bind-mounted file. Change only the affected container.
@@ -146,28 +151,41 @@ def check_network(items, roles):
 def verify(cfg, rows, command="verify"):
     items = containers()
     check_network(items, services(cfg, rows))
-    panel_proxy = urls(rows).get(cfg["PANEL_PROXY"], "")
-    panel_env = items[cfg["PANEL"]]["Config"]["Env"]
-    require(all(key + "=" + panel_proxy in panel_env for key in ("HTTP_PROXY", "HTTPS_PROXY")),
-            "Проверьте PANEL_PROXY и выполните deploy")
+    if cfg["PANEL"] == "omc":
+        panel_proxy = urls(rows).get(cfg["PANEL_PROXY"], "")
+        panel_env = items["omc"]["Config"]["Env"]
+        require(all(key + "=" + panel_proxy in panel_env for key in ("HTTP_PROXY", "HTTPS_PROXY")),
+                "Проверьте PANEL_PROXY и выполните deploy")
     for path, value in rendered(cfg, rows).items():
         require(path.is_file() and path.read_text() == value, f"Изменён {path.name}. Выполните deploy")
     params = {"ports": {r["name"]: r["port"] for r in rows}}
     if command != "exits":
         params.update(role=cfg["PANEL"], management=host.key("management.key"),
-                      admin=host.key("admin.key") if cfg["PANEL"] == "cpamp" else "",
                       target=urls(rows).get(cfg["CPA_PROXY"], "") if cfg["CPA_PROXY"] else None)
     compose("exec", "-T", "cpa", "python3", "/opt/checks.py", command, input=json.dumps(params))
     if command != "exits":
-        panel_health = "/health" if cfg["PANEL"] == "cpamp" else "/api/healthz"
+        panel_health = "/management.html" if cfg["PANEL"] == "management" else "/api/healthz"
         for port, route, expected in [(8317, "/v1/models", 401), (18317, panel_health, 200)]:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             try:
-                conn.request("GET", route)
+                conn.request("HEAD" if route == "/management.html" else "GET", route)
                 require(conn.getresponse().status == expected, f"Нет доступа к 127.0.0.1:{port}")
             finally:
                 conn.close()
         print("OK. Проверены порты Docker, доступ к CPA и панели. Портов SOCKS5:", len(rows))
+
+
+def remove_legacy_panel(items):
+    # CPAMP is no longer defined in compose.yaml. Only retire this project's old container.
+    legacy = items.get("cpamp")
+    if not legacy:
+        return
+    labels = legacy["Config"]["Labels"]
+    require(labels.get("com.docker.compose.project") == host.PROJECT
+            and labels.get("com.docker.compose.service") == "cpamp", "Проверьте прежний контейнер панели")
+    print("Останавливаю прежнюю панель CPAMP. Её данные останутся в state/data/cpamp/.", flush=True)
+    host.run("docker", "stop", legacy["Id"], capture=True)
+    host.run("docker", "rm", legacy["Id"], capture=True)
 
 
 def start(roles, proxy_only=False):
@@ -255,6 +273,7 @@ def deploy(cfg, rows, proxy_only=False):
         started = True
         if "caddy" in old and previous.get("CVPS_CADDY_CONFIG") != env.get("CVPS_CADDY_CONFIG"):
             compose("--profile", "*", "rm", "-sf", "caddy")
+        remove_legacy_panel(old)
         start(roles, proxy_only)
         verify(cfg, rows, "apply")
         if not proxy_only:
@@ -266,7 +285,10 @@ def deploy(cfg, rows, proxy_only=False):
                 compose("--profile", "*", "down")
         finally:
             restore(changes)
-        if started and previous and old:
+        if started and "cpamp" in old:
+            print("Автовозврат к CPAMP недоступен. Данные сохранены. Исправьте ошибку и повторите deploy.",
+                  file=sys.stderr)
+        elif started and previous and old:
             print("Восстанавливаю предыдущий набор контейнеров", file=sys.stderr)
             start(list(old), proxy_only)
         raise
@@ -274,7 +296,7 @@ def deploy(cfg, rows, proxy_only=False):
         (ETC / "xray.json").unlink(missing_ok=True)
     if not caddy(cfg):
         (ETC / "Caddyfile").unlink(missing_ok=True)
-    print("Ключ входа в панель:", ETC / ("admin.key" if cfg["PANEL"] == "cpamp" else "management.key"))
+    print("Ключ входа в панель:", ETC / "management.key")
     if not proxy_only:
         show_claude_path(cfg)
 
@@ -297,6 +319,8 @@ def main():
         with host.lock():
             if cmd in ("status", "logs", "down"):
                 require(host.current_env(), "Сначала выполните deploy")
+                if cmd == "down":
+                    remove_legacy_panel(containers())
                 commands = {"status": ["ps", "-a"], "logs": ["logs", "--tail", "60"], "down": ["down"]}
                 compose("--profile", "*", *commands[cmd])
                 return

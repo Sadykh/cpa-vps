@@ -63,8 +63,7 @@ def key(filename):
     require(not path.is_symlink(), f"Проверьте {path}")
     if not path.exists():
         guards = {"management.key": [DATA / "cpa/config.yaml", STATE / "applied.json"],
-                  "omc.key": [ETC / "omc.env", DATA / "omc/oh-my-cpa.db"],
-                  "admin.key": [ETC / "cpamp.json", DATA / "cpamp/usage.sqlite"]}
+                  "omc.key": [ETC / "omc.env", DATA / "omc/oh-my-cpa.db"]}
         require(not any(p.exists() for p in guards[filename]),
                 f"Восстановите {filename} из резервной копии")
         atomic(path, secrets.token_hex(32) + "\n", service=True)
@@ -116,12 +115,19 @@ def digest(path):
 
 
 def install(role, arch):
-    spec = json.loads((ROOT / "releases.json").read_text())[role][arch]
+    pins = json.loads((ROOT / "releases.json").read_text())
+    if role == "management":
+        install("caddy", arch)
+        spec = pins[role]
+        filename, mode, checksum = "management.html", 0o644, spec["sha256"]
+    else:
+        spec = pins[role][arch]
+        filename, mode, checksum = "app", 0o755, spec["binary_sha256"]
     directory(ROOT / "build")
     directory(ROOT / "build" / role)
-    target = ROOT / "build" / role / "app"
-    if target.is_file() and not target.is_symlink() and digest(target) == spec["binary_sha256"]:
-        target.chmod(0o755)
+    target = ROOT / "build" / role / filename
+    if target.is_file() and not target.is_symlink() and digest(target) == checksum:
+        target.chmod(mode)
         return
     url = spec["url"]
     name = url.rsplit("/", 1)[1]
@@ -132,8 +138,10 @@ def install(role, arch):
             print(f"Загрузка {name}", flush=True)
             run("curl", "-qfsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
                 "--max-time", "300", "--output", archive, url)
-        require(digest(archive) == spec["sha256"], f"SHA-256 архива {name} не совпадает")
-        if name.endswith(".zip"):
+        require(digest(archive) == spec["sha256"], f"SHA-256 файла {name} не совпадает")
+        if role == "management":
+            binary = archive.read_bytes()
+        elif name.endswith(".zip"):
             with zipfile.ZipFile(archive) as z:
                 binary = z.read(spec["member"])
         else:
@@ -141,14 +149,17 @@ def install(role, arch):
                 member = t.getmember(spec["member"])
                 require(member.isfile(), "Недопустимый тип файла")
                 binary = t.extractfile(member).read()
-        require(hashlib.sha256(binary).hexdigest() == spec["binary_sha256"],
-                f"SHA-256 программы {role} не совпадает")
-        atomic(target, binary, 0o755)
+        require(hashlib.sha256(binary).hexdigest() == checksum, f"SHA-256 для {role} не совпадает")
+        atomic(target, binary, mode)
 
 
 def image_tag(role, arch):
-    binary = json.loads((ROOT / "releases.json").read_text())[role][arch]["binary_sha256"]
+    pins = json.loads((ROOT / "releases.json").read_text())
+    binary = pins["caddy" if role == "management" else role][arch]["binary_sha256"]
     sha = hashlib.sha256(binary.encode())
+    if role == "management":
+        sha.update(pins[role]["sha256"].encode())
+        sha.update((ROOT / "management.Caddyfile").read_bytes())
     for name in ("Dockerfile", "checks.py"):
         sha.update((ROOT / name).read_bytes())
     return sha.hexdigest()[:16]
