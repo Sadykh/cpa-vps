@@ -1,6 +1,120 @@
 # CLIProxyAPI на VPS с Docker Compose
 
-Скопируйте на сервер одну папку `automation-vps`. В [compose.yaml](compose.yaml) запущены CLIProxyAPI и одна из панелей, Oh My CPA или CPA Manager Plus. По желанию добавьте Xray с несколькими выходами и Caddy для HTTPS. Графическая среда и Proxmox не нужны.
+На одном VPS запускаются CLIProxyAPI и выбранная панель — Oh My CPA или CPA Manager Plus. По желанию можно добавить несколько выходов Xray и HTTPS через Caddy. Графическая среда и Proxmox не нужны.
+
+## Установка на чистый VPS
+
+Команды ниже рассчитаны на **Debian 12/13 или Ubuntu Server 22.04/24.04**, архитектуру amd64 или arm64. Подключитесь к VPS по SSH. Выполняйте команды на сервере от `root`. Если вошли под пользователем с правами sudo, сначала выполните `sudo -i`.
+
+### 1. Клонируйте репозиторий
+
+Если в образе нет Git или корневых сертификатов, сначала выполните `apt-get update && apt-get install -y git ca-certificates`. Для клонирования по HTTPS ключ GitHub не требуется.
+
+```bash
+git clone https://github.com/Sadykh/cpa-vps.git /root/automation-vps
+chmod 700 /root/automation-vps
+cd /root/automation-vps
+```
+
+Все дальнейшие команды на VPS выполняйте из `/root/automation-vps`. При повторном подключении достаточно выполнить `cd /root/automation-vps`.
+
+### 2. Установите зависимости и Docker
+
+```bash
+apt-get update
+apt-get install -y ca-certificates curl python3
+```
+
+Если на сервере уже работают Docker Engine, Buildx и Compose, пропустите следующий блок и перейдите к проверке версий. Для чистого сервера подключите официальный репозиторий Docker. Блок сам выбирает дистрибутив по `/etc/os-release`. Инструкции Docker для [Debian](https://docs.docker.com/engine/install/debian/) и [Ubuntu](https://docs.docker.com/engine/install/ubuntu/).
+
+```bash
+(
+  set -eu
+  . /etc/os-release
+  repo="https://download.docker.com/linux/$ID"
+  install -d -m 0755 /etc/apt/keyrings
+  curl -fsSL "$repo/gpg" -o /etc/apt/keyrings/docker.asc
+  chmod 0644 /etc/apt/keyrings/docker.asc
+
+  cat > /etc/apt/sources.list.d/docker.sources <<EOF
+Types: deb
+URIs: $repo
+Suites: ${UBUNTU_CODENAME:-$VERSION_CODENAME}
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
+
+  apt-get update
+  apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+)
+```
+
+Проверьте доступ к локальному Docker Engine и версии инструментов.
+
+```bash
+python3 --version
+docker info --format '{{.ServerVersion}}'
+docker buildx version
+docker compose version
+```
+
+Нужны Python 3.10+ и Compose 2.20.2+ с поддержкой `start_interval`. Рекомендуется [Docker Engine 28 или новее](https://docs.docker.com/engine/network/port-publishing/). В старых версиях порты, опубликованные на localhost, могли быть видны соседям по сети L2. Используйте стандартную bridge-сеть Docker без внешней маршрутизации к IP контейнеров и без переназначения UID.
+
+### 3. Выберите способ доступа
+
+- **Только SSH.** Оставьте в firewall хостера доступ по SSH. Домены не нужны. Для работы со своего компьютера откройте [SSH-туннель](#как-открыть-туннель) после установки.
+- **HTTPS для API, панели или обоих сервисов.** Заранее направьте DNS нужных доменов на VPS. Дополнительно разрешите входящие TCP 80 и 443. Убедитесь, что эти порты свободны для Caddy. Для панели подготовьте внешний IP компьютера, с которого будете входить.
+
+В обоих случаях локальные порты 8317 и 18317 должны быть свободны. Оставьте их, порты SOCKS5 и порты обратного вызова OAuth закрытыми для входящих соединений из интернета.
+
+### 4. Запустите мастер установки
+
+Если нужен прокси с первого запроса, сначала [настройте выходы Xray](#настройка-до-установки-и-повторный-запуск). По умолчанию список выходов пуст и Xray выключен.
+
+```bash
+./deploy.sh deploy
+```
+
+При первом запуске в терминале мастер задаст вопросы, если ещё нет `config.env`.
+
+1. Выберите панель. Введите `1` для Oh My CPA или `2` для CPA Manager Plus.
+2. Укажите домен API, например `api.example.org`, или нажмите Enter для доступа через SSH.
+3. Укажите отдельный домен панели, например `panel.example.org`, или нажмите Enter.
+4. Если у панели есть домен, укажите разрешённые IP или сети CIDR через запятую. Введите `-`, чтобы оставить панель доступной только по SSH.
+
+Вводите домены без `https://`, порта и пути. Если нажать Enter на первых трёх вопросах, установится Oh My CPA с доступом через SSH. Установщик подготовит ключи, проверит SHA-256 релизов, соберёт образы и запустит контейнеры.
+
+### 5. Проверьте запуск и подключитесь
+
+```bash
+./deploy.sh status
+./deploy.sh verify
+```
+
+У запущенных контейнеров должен быть статус `healthy`, а `verify` должен вывести `OK`. При ошибке посмотрите `./deploy.sh logs`. Журналы могут содержать конфиденциальную информацию.
+
+1. Если настроили HTTPS, дождитесь выдачи сертификата и [проверьте домены](#публикация-доменов-через-https). Для панели без домена [откройте туннель](#как-открыть-туннель) на порт 18317.
+2. Войдите в панель с [ключом администратора](#адреса-и-ключи-доступа) и добавьте аккаунт поставщика моделей.
+3. Скачайте на свой компьютер [готовый файл Claude Code](#скачать-готовый-settingsjson) из `state/claude/settings.json` и проверьте подключение.
+
+### Настройка до установки и повторный запуск
+
+Чтобы сначала просмотреть настройки или добавить [выходы Xray](#несколько-выходов-xray), на шаге 4 вместо немедленного запуска выполните `./deploy.sh init`. Мастер создаст недостающие `config.env` и `outbounds.json` с правами 600. Заполните файлы и выполните команды ниже.
+
+```bash
+./deploy.sh plan
+./deploy.sh deploy
+./deploy.sh verify
+```
+
+Если `config.env` уже есть, обычный запуск использует сохранённые значения без вопросов. Для повторной настройки выполните `./deploy.sh init --interactive` или `./deploy.sh deploy --interactive`, чтобы сразу применить изменения. Enter сохраняет текущее значение, `-` в поле домена отключает HTTPS для этого сервиса. При отключении домена панели очищается и `PANEL_ALLOW`. Пока мастер задаёт вопросы, Ctrl+C отменяет ввод без изменения файлов настроек. Список выходов и привязки прокси сохраняются.
+
+Для скриптов используйте `./deploy.sh init --non-interactive`, подготовьте нужные значения в файлах и выполните `./deploy.sh deploy --non-interactive`. Без терминала вопросы по умолчанию отключены. В этом режиме `deploy` ожидает готовые файлы.
+
+Файл `.env` с [профилями Compose](https://docs.docker.com/compose/how-tos/profiles/) формируется автоматически. Меняйте только `config.env` и `outbounds.json`. После первого запуска доступны обычные команды `docker compose ps`, `docker compose logs --tail 60 cpa` и `docker compose up -d --wait`. Для применения изменений входных файлов используйте `./deploy.sh deploy`.
+
+## Как устроена сеть
 
 ```text
 На VPS                              В сети проекта Compose
@@ -16,46 +130,6 @@ TCP 80, 443 (только с доменами) ──► Caddy ──► cpa:831
 ```
 
 **SOCKS5 доступен только на общем localhost контейнеров CPA, панели и Xray.** В Docker нет публикаций портов SOCKS5, в том числе на localhost хоста. Порты обратного вызова OAuth также не публикуются. Панель и Xray используют [network_mode: service:cpa](https://docs.docker.com/reference/compose-file/services/#network_mode). Отдельный Caddy обращается к сервисам по DNS-имени `cpa`.
-
-## Первый запуск
-
-- Linux VPS с архитектурой amd64 или arm64, локальный Docker Engine и Docker Compose с поддержкой `start_interval` (2.20.2+), Python 3.10+, curl, сертификаты CA. Для установки Docker см. инструкции для [Debian](https://docs.docker.com/engine/install/debian/) и [Ubuntu](https://docs.docker.com/engine/install/ubuntu/).
-- Рекомендуется [Docker Engine 28 или новее](https://docs.docker.com/engine/network/port-publishing/). В старых версиях опубликованные на localhost порты могли быть видны соседям по сети L2. Используйте стандартную bridge-сеть Docker без внешней маршрутизации к IP контейнеров.
-- На VPS нужны свободные локальные TCP 8317 и 18317. В firewall хостера оставьте доступ к SSH. Для публичного HTTPS дополнительно разрешите TCP 80 и 443.
-- Выполняйте команды от одного пользователя с доступом к Docker в каталоге, доступном только ему. Используйте стандартный локальный Docker Engine без переназначения UID. Скрипт не устанавливает Docker и не меняет службы хоста.
-
-```bash
-cd /root/automation-vps
-chmod 700 . deploy.sh
-docker compose version
-./deploy.sh deploy
-```
-
-**При первом запуске в терминале `deploy` открывает мастер настройки**, если файла `config.env` ещё нет. После ввода ответов он сохраняет настройки и запускает установку. После успешной проверки на VPS появится [готовый файл для Claude Code](#подключение-claude-code-к-vps) в `state/claude/settings.json`.
-
-1. Выберите панель. Введите `1` для Oh My CPA или `2` для CPA Manager Plus.
-2. Укажите домен API, например `api.example.org`. Нажмите Enter, чтобы оставить доступ только через SSH.
-3. Отдельно укажите домен панели, например `panel.example.org`, или нажмите Enter. Домены API и панели должны различаться.
-4. Если у панели есть домен, укажите внешний IP компьютера, с которого будете входить. Можно ввести несколько IP или сетей CIDR через запятую. Введите `-`, чтобы отказаться от HTTPS для панели.
-
-Вводите домены без `https://`, порта и пути. Для [доступа по HTTPS](#публикация-доменов-через-https) заранее направьте DNS на VPS и откройте TCP 80 и 443. Если нажать Enter на первых трёх вопросах, установится Oh My CPA с [доступом через SSH](#когда-нужен-ssh-туннель).
-
-### Настройка до установки и повторный запуск
-
-Чтобы сначала просмотреть настройки или добавить [выходы Xray](#несколько-выходов-xray), начните с `init`. Мастер создаст недостающие `config.env` и `outbounds.json` с правами 600. По умолчанию список выходов пуст (`[]`). До выполнения `deploy` можно менять оба файла.
-
-```bash
-./deploy.sh init
-./deploy.sh plan
-./deploy.sh deploy
-./deploy.sh verify
-```
-
-Если `config.env` уже есть, обычный запуск использует сохранённые значения без вопросов. Для повторной настройки выполните `./deploy.sh init --interactive` или `./deploy.sh deploy --interactive`, чтобы сразу применить изменения. Enter сохраняет текущее значение, `-` в поле домена отключает HTTPS для этого сервиса. При отключении домена панели очищается и `PANEL_ALLOW`. Пока мастер задаёт вопросы, Ctrl+C отменяет ввод без изменения файлов настроек. Список выходов и привязки прокси сохраняются.
-
-Для скриптов используйте `./deploy.sh init --non-interactive`, подготовьте нужные значения в файлах и выполните `./deploy.sh deploy --non-interactive`. Без терминала вопросы по умолчанию отключены. В этом режиме `deploy` ожидает готовые файлы.
-
-`deploy` готовит ключи, проверяет SHA-256 релизов, собирает локальные образы, выбирает [профили Compose](https://docs.docker.com/compose/how-tos/profiles/) и запускает контейнеры с проверкой готовности. Файл `.env` формируется автоматически. Меняйте только `config.env` и `outbounds.json`. После первого запуска доступны обычные команды `docker compose ps`, `docker compose logs --tail 60 cpa` и `docker compose up -d --wait`. Для применения изменений входных файлов используйте `./deploy.sh deploy`.
 
 ## Когда нужен SSH-туннель
 
@@ -258,7 +332,7 @@ PANEL=omc
 API_DOMAIN=api.example.org
 PANEL_DOMAIN=panel.example.org
 PANEL_ALLOW=198.51.100.15/32,2001:db8:1234::5/128
-CPA_PROXY=office
+CPA_PROXY=
 PANEL_PROXY=
 ```
 
@@ -314,15 +388,6 @@ PANEL_PROXY=
 | `build/` | Восстанавливаемый кэш проверенных исполняемых файлов |
 
 При запуске от root контейнеры работают с UID/GID `10001:10001`. Для обычного пользователя используется его UID/GID. Конфигурации и ключи передаются через файловые монтирования. Образы собираются только из выбранной программы, скрипта проверок и базового `python:3.14.7-slim`. [.dockerignore](.dockerignore) исключает из контекста сборки входные файлы, базы и ключи.
-
-### Перенос с прежней версии automation-vps на systemd
-
-Пропустите этот раздел для новой установки. Автоматического переноса с хоста нет.
-
-1. Сделайте резервную копию старой установки. Остановите действующие службы `cvps-caddy`, `cvps-panel`, `cvps-cpa`, `cvps-xray` и отключите их автозапуск, чтобы они не занимали порты. Сохраните старые файлы для возврата.
-2. До первого `deploy` перенесите в новую папку `config.env` и `outbounds.json` с правами 600. Скопируйте существующие ключи `management.key`, `admin.key` и `omc.key` из `/etc/claude-vps/` в `state/etc/`. Из `/var/lib/claude-vps/` скопируйте существующие каталоги `cpa`, `omc`, `cpamp`, `caddy` в `state/data/` с сохранением скрытых файлов.
-3. В копии `state/data/cpa/config.yaml` измените только `server.host` на `"0.0.0.0"` для сети Docker. Внутренние пути и адреса SOCKS5 остаются прежними. Проверьте владельца данных и ключей. Например, при запуске от root в каталоге новой установки выполните `chown -R 10001:10001 state/data state/etc` и `chmod 700 state`.
-4. Запустите `./deploy.sh deploy` и `./deploy.sh verify`. Проверьте вход, список аккаунтов, работу выходов и при наличии доменов доступ по HTTPS.
 
 ### Версии и тесты
 
