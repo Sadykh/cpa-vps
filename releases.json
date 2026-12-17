@@ -1,0 +1,72 @@
+{
+  "cpa": {
+    "arm64": {
+      "url": "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.27/CLIProxyAPI_8.1.27_linux_aarch64.tar.gz",
+      "sha256": "95752c449c7dc7d7c25ffd32ec1930e6e693b906db568c04920ab6134edc56d9",
+      "member": "cli-proxy-api",
+      "binary_sha256": "d44dc1aaeef4e3543e322bb03cd6c3b36048d795f2f412c05371cded024e92a7"
+    },
+    "amd64": {
+      "url": "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.27/CLIProxyAPI_8.1.27_linux_amd64.tar.gz",
+      "sha256": "ea650c0354225ad82502e95175d5c78eb03cb5ab50136b196b06cbaa3ee5a549",
+      "member": "cli-proxy-api",
+      "binary_sha256": "d086c5cb0cd57f15054677bf4d9e810ddad6a9c06724494280588f8a18d4c101"
+    }
+  },
+  "xray": {
+    "amd64": {
+      "url": "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip",
+      "sha256": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
+      "member": "xray",
+      "binary_sha256": "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d"
+    },
+    "arm64": {
+      "url": "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip",
+      "sha256": "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
+      "member": "xray",
+      "binary_sha256": "c2d1e66a130556d32089adcf38202fcb6f9027e41fb456cc2cda9a5fabdc093a"
+    }
+  },
+  "cpamp": {
+    "amd64": {
+      "url": "https://github.com/cpamp-hq/cpamp/releases/download/v1.14.13/cpa-manager-plus_v1.14.13_linux_amd64.tar.gz",
+      "sha256": "94adcb75b118f50aae28d6da0e161b5f0307cfbfd99e151cd59f6f4037185139",
+      "member": "cpa-manager-plus_v1.14.13_linux_amd64/cpa-manager-plus",
+      "binary_sha256": "4f1a6f1f9bd87e6fe7b51f2ac48b2af16bc287904ee448624a5dcd84bd6f82fa"
+    },
+    "arm64": {
+      "url": "https://github.com/cpamp-hq/cpamp/releases/download/v1.14.13/cpa-manager-plus_v1.14.13_linux_arm64.tar.gz",
+      "sha256": "d3916be0a0613cf03d9411e90149b7f5f19ca79864fa0f0c0516cef39715bb84",
+      "member": "cpa-manager-plus_v1.14.13_linux_arm64/cpa-manager-plus",
+      "binary_sha256": "856ce20ff60949d0d472ce3a904e3f46f374d17a3c3327405112449cd9cf8ffb"
+    }
+  },
+  "omc": {
+    "amd64": {
+      "url": "https://github.com/WizisCool/oh-my-cpa/releases/download/v0.4.32/oh-my-cpa_0.4.32_linux_amd64.tar.gz",
+      "sha256": "813ffdbe1a685cec5b50ac1ec1d319490628929e6750ea18098cf84c5ce6ec2b",
+      "member": "oh-my-cpa",
+      "binary_sha256": "e7ea5b92777b014cdf4ee553728ebaa172bf60361976e553c81e9af04a21f953"
+    },
+    "arm64": {
+      "url": "https://github.com/WizisCool/oh-my-cpa/releases/download/v0.4.32/oh-my-cpa_0.4.32_linux_arm64.tar.gz",
+      "sha256": "538311e2a5aebd77534bb342607a7eab7a638e48b0dd385ee5b98f9a70436c76",
+      "member": "oh-my-cpa",
+      "binary_sha256": "eb5682f0670e53e4128f66452b4a7934970a9272bd2e10bc768e5dcf2db9d1df"
+    }
+  },
+  "caddy": {
+    "amd64": {
+      "url": "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz",
+      "sha256": "5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb",
+      "member": "caddy",
+      "binary_sha256": "a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf"
+    },
+    "arm64": {
+      "url": "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_arm64.tar.gz",
+      "sha256": "5e377cff994fc9362a6fcf695c53f226cfca3a3ef85bd3a3687cf252d6310165",
+      "member": "caddy",
+      "binary_sha256": "762d7763ed8e303d50bf11fb0274627266907ea8c170720d7d9a6fd0b9bf5c65"
+    }
+  }
+}

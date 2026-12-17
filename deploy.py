@@ -1,0 +1,329 @@
+"""Prepare an installation and reconcile one local Docker Compose project."""
+import argparse
+import hashlib
+import http.client
+import json
+import secrets
+import subprocess
+import sys
+import uuid
+
+import host
+import wizard
+from host import DATA, ENV, ETC, compose
+from settings import (ROOT, STATE, caddy, claude_settings, initial_cpa, load, panel_config,
+                      parse_outbounds, private, require, urls, xray)
+
+APPLIED = STATE / "applied.json"
+CLAUDE_SETTINGS = STATE / "claude/settings.json"
+
+
+def init(interactive=False):
+    config = ROOT / "config.env"
+    outbounds = ROOT / "outbounds.json"
+    if interactive or not config.exists():
+        existing = private(config) if config.exists() else None
+        raw = existing if existing is not None else (ROOT / "config.env.example").read_text()
+        if interactive:
+            rows = parse_outbounds(private(outbounds)) if outbounds.exists() else []
+            try:
+                raw = wizard.configure(raw, rows)
+            except (EOFError, KeyboardInterrupt):
+                sys.exit("\nНастройка отменена. Входные файлы не изменены.")
+        if raw != existing:
+            host.atomic(config, raw)
+            print("Создан config.env" if existing is None else "Обновлён config.env")
+    if not outbounds.exists():
+        host.atomic(outbounds, "[]\n")
+        print("Создан outbounds.json")
+
+
+def plan(cfg, rows):
+    print("Панель:", "Oh My CPA" if cfg["PANEL"] == "omc" else "CPA Manager Plus")
+    print("API: http://127.0.0.1:8317     UI: http://127.0.0.1:18317")
+    for field in ("API_DOMAIN", "PANEL_DOMAIN"):
+        if cfg[field]:
+            print(f"{field}: https://{cfg[field]}")
+    if not rows:
+        print("Xray выключен.")
+    else:
+        print("SOCKS5 внутри контейнеров CPA, панели и Xray")
+    for name, url in urls(rows).items():
+        print(f"{name:20} {url}")
+    print("CPA_PROXY:", cfg["CPA_PROXY"] or "из настроек CPA")
+    print("PANEL_PROXY:", cfg["PANEL_PROXY"] or "не задан")
+
+
+def services(cfg, rows):
+    roles = ["cpa", cfg["PANEL"]]
+    if rows:
+        roles.append("xray")
+    if caddy(cfg):
+        roles.append("caddy")
+    return roles
+
+
+def prepare(cfg, rows):
+    host.directory(ETC)
+    host.directory(DATA)
+    for role in services(cfg, rows):
+        if role != "xray":
+            host.directory(DATA / role, service=True)
+    host.directory(DATA / "cpa/auth", service=True)
+    management = host.key("management.key")
+    path = DATA / "cpa/config.yaml"
+    require(not path.is_symlink(), "Проверьте config.yaml")
+    if not path.exists():
+        require(not APPLIED.exists(), "Восстановите отсутствующий config.yaml из копии")
+        seed = initial_cpa(uuid.uuid4(), management, secrets.token_hex(32),
+                           urls(rows).get(cfg["CPA_PROXY"], ""))
+        host.atomic(path, seed, service=True)
+    if cfg["PANEL"] == "cpamp":
+        host.key("admin.key")
+    else:
+        host.key("omc.key")
+
+
+def rendered(cfg, rows):
+    panel = panel_config(cfg)
+    if cfg["PANEL"] == "cpamp":
+        files = {ETC / "cpamp.json": panel}
+    else:
+        panel += f"OMCPA_CPA_MANAGEMENT_KEY={(ETC / 'management.key').read_text().strip()}\n"
+        panel += f"OMCPA_MASTER_KEY={(ETC / 'omc.key').read_text().strip()}\n"
+        files = {ETC / "omc.env": panel}
+    if rows:
+        files[ETC / "xray.json"] = json.dumps(xray(rows), indent=2, allow_nan=False) + "\n"
+    if caddy(cfg):
+        files[ETC / "Caddyfile"] = caddy(cfg)
+    return files
+
+
+def environment(cfg, rows, files, arch):
+    roles = services(cfg, rows)
+    profiles = ["https" if role == "caddy" else role for role in roles if role != "cpa"]
+    values = {"COMPOSE_PROJECT_NAME": host.PROJECT, "COMPOSE_PROFILES": ",".join(profiles),
+              "CVPS_USER": host.USER, "CVPS_PANEL_PROXY": urls(rows).get(cfg["PANEL_PROXY"], "")}
+    for role in roles:
+        values["CVPS_" + role.upper()] = host.image_tag(role, arch)
+    # Compose doesn't track edits of a bind-mounted file. Change only the affected container.
+    for path, content in files.items():
+        name = {"xray.json": "XRAY", "Caddyfile": "CADDY"}.get(path.name, "PANEL")
+        values[f"CVPS_{name}_CONFIG"] = hashlib.sha256(content.encode()).hexdigest()
+    return values
+
+
+def containers():
+    ids = compose("--profile", "*", "ps", "-aq", capture=True).split()
+    if not ids:
+        return {}
+    result = json.loads(host.run("docker", "inspect", *ids, capture=True))
+    return {item["Config"]["Labels"]["com.docker.compose.service"]: item for item in result}
+
+
+def check_network(items, roles):
+    require(set(items) == set(roles), "Неверный набор контейнеров. Выполните deploy")
+    for role, item in items.items():
+        require(item["State"]["Running"] and not item["State"]["Restarting"]
+                and item["State"].get("Health", {}).get("Status") == "healthy",
+                f"Контейнер {role} не готов. Проверьте ./deploy.sh status и ./deploy.sh logs")
+        config = item["HostConfig"]
+        mode = config["NetworkMode"]
+        expected = {}
+        if role == "cpa":
+            expected = {f"{port}/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]
+                        for port in (8317, 18317)}
+        elif role == "caddy":
+            expected = {"8080/tcp": [{"HostIp": "", "HostPort": "80"}],
+                        "8443/tcp": [{"HostIp": "", "HostPort": "443"}]}
+        else:
+            require(mode == "container:" + items["cpa"]["Id"],
+                    f"{role} должен использовать сеть CPA")
+        require(mode != "host" and (config.get("PortBindings") or {}) == expected,
+                f"Неожиданная публикация портов у {role}")
+
+
+def verify(cfg, rows, command="verify"):
+    items = containers()
+    check_network(items, services(cfg, rows))
+    panel_proxy = urls(rows).get(cfg["PANEL_PROXY"], "")
+    panel_env = items[cfg["PANEL"]]["Config"]["Env"]
+    require(all(key + "=" + panel_proxy in panel_env for key in ("HTTP_PROXY", "HTTPS_PROXY")),
+            "Проверьте PANEL_PROXY и выполните deploy")
+    for path, value in rendered(cfg, rows).items():
+        require(path.is_file() and path.read_text() == value, f"Изменён {path.name}. Выполните deploy")
+    params = {"ports": {r["name"]: r["port"] for r in rows}}
+    if command != "exits":
+        params.update(role=cfg["PANEL"], management=host.key("management.key"),
+                      admin=host.key("admin.key") if cfg["PANEL"] == "cpamp" else "",
+                      target=urls(rows).get(cfg["CPA_PROXY"], "") if cfg["CPA_PROXY"] else None)
+    compose("exec", "-T", "cpa", "python3", "/opt/checks.py", command, input=json.dumps(params))
+    if command != "exits":
+        panel_health = "/health" if cfg["PANEL"] == "cpamp" else "/api/healthz"
+        for port, route, expected in [(8317, "/v1/models", 401), (18317, panel_health, 200)]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", route)
+                require(conn.getresponse().status == expected, f"Нет доступа к 127.0.0.1:{port}")
+            finally:
+                conn.close()
+        print("OK. Проверены порты Docker, доступ к CPA и панели. Портов SOCKS5:", len(rows))
+
+
+def start(roles, proxy_only=False):
+    # A deselected Compose profile does not automatically remove its old containers.
+    obsolete = set(containers()) - set(roles)
+    if obsolete:
+        compose("--profile", "*", "rm", "-sf", *sorted(obsolete))
+    args = ["up", "-d", "--wait", "--wait-timeout", "90", "--no-build", "--pull", "never"]
+    if not proxy_only:
+        compose(*args)
+    elif "xray" in roles:
+        compose(*args, "--no-deps", "xray")
+
+
+def restore(changes):
+    for path, content in changes.items():
+        if content is None:
+            path.unlink(missing_ok=True)
+        else:
+            host.atomic(path, content, service=path.parent == ETC)
+
+
+def write_claude_settings(cfg, changes=None):
+    # Read the live v8 client key, including any rotation made through the panel.
+    # Keep both the management request and its response off the console and argv.
+    management = host.key("management.key")
+    response = compose("exec", "-T", "cpa", "python3", "/opt/checks.py", "client-key",
+                       input=json.dumps({"management": management}), capture=True)
+    key = json.loads(response)
+    require(isinstance(key, str) and key and key != management, "Нет клиентского ключа для Claude Code")
+    path = CLAUDE_SETTINGS
+    host.directory(path.parent)
+    require(not path.is_symlink(), "Недопустимая ссылка на settings.json")
+    if changes is not None:
+        changes[path] = private(path) if path.exists() else None
+    host.atomic(path, claude_settings(cfg, key))
+
+
+def show_claude_path(cfg):
+    print("Настройки Claude Code с клиентским ключом:", CLAUDE_SETTINGS)
+    if not cfg["API_DOMAIN"]:
+        print("Для подключения с компьютера откройте SSH-туннель на порт 8317.")
+
+
+def deploy(cfg, rows, proxy_only=False):
+    previous = host.current_env()
+    if not proxy_only:
+        prepare(cfg, rows)
+    files = rendered(cfg, rows)
+    roles = services(cfg, rows)
+    arch = host.architecture()
+    env = environment(cfg, rows, files, arch)
+    if proxy_only:
+        ignored = {"COMPOSE_PROFILES", "CVPS_XRAY", "CVPS_XRAY_CONFIG"}
+        require({k: v for k, v in previous.items() if k not in ignored}
+                == {k: v for k, v in env.items() if k not in ignored},
+                "Изменились параметры других контейнеров. Выполните deploy")
+    changes = {}
+    started = False
+    old = {}
+    try:
+        changes[ENV] = ENV.read_text() if ENV.exists() else None
+        host.atomic(ENV, host.render_env(env))
+        compose("config", "--quiet")
+        host.build([role for role in roles if not proxy_only or role == "xray"], env, arch)
+        for path, value in files.items():
+            previous_file = path.read_text() if path.exists() else None
+            if proxy_only and path.name != "xray.json":
+                require(previous_file == value, f"Изменён {path.name}. Выполните deploy")
+                continue
+            if path.name in ("xray.json", "Caddyfile"):
+                candidate = ETC / (path.name + ".new")
+                try:
+                    host.atomic(candidate, value, service=True)
+                    host.validate("xray" if path.name == "xray.json" else "caddy", env, candidate)
+                finally:
+                    candidate.unlink(missing_ok=True)
+            if previous_file == value:
+                continue
+            changes[path] = previous_file
+            host.atomic(path, value, service=True)
+        old = containers()
+        if proxy_only:
+            require({"cpa", cfg["PANEL"]} <= old.keys(), "Сначала запустите deploy")
+        started = True
+        if "caddy" in old and previous.get("CVPS_CADDY_CONFIG") != env.get("CVPS_CADDY_CONFIG"):
+            compose("--profile", "*", "rm", "-sf", "caddy")
+        start(roles, proxy_only)
+        verify(cfg, rows, "apply")
+        if not proxy_only:
+            write_claude_settings(cfg, changes)
+        host.atomic(APPLIED, json.dumps(cfg))
+    except (Exception, KeyboardInterrupt):
+        try:
+            if started and not old:
+                compose("--profile", "*", "down")
+        finally:
+            restore(changes)
+        if started and previous and old:
+            print("Восстанавливаю предыдущий набор контейнеров", file=sys.stderr)
+            start(list(old), proxy_only)
+        raise
+    if not rows:
+        (ETC / "xray.json").unlink(missing_ok=True)
+    if not caddy(cfg):
+        (ETC / "Caddyfile").unlink(missing_ok=True)
+    print("Ключ входа в панель:", ETC / ("admin.key" if cfg["PANEL"] == "cpamp" else "management.key"))
+    if not proxy_only:
+        show_claude_path(cfg)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="./deploy.sh", description="CLIProxyAPI в Docker Compose")
+    parser.add_argument("command", choices=["init", "plan", "deploy", "settings", "proxy", "verify", "exits",
+                                            "status", "logs", "down"])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--interactive", action="store_true", help="повторно выбрать панель и домены")
+    mode.add_argument("--non-interactive", action="store_true", help="пропустить вопросы при установке")
+    args = parser.parse_args()
+    cmd = args.command
+    if cmd not in ("init", "deploy") and (args.interactive or args.non_interactive):
+        parser.error("Режим ввода доступен только для init и deploy")
+    try:
+        if cmd == "plan":
+            plan(*load())
+            return
+        with host.lock():
+            if cmd in ("status", "logs", "down"):
+                require(host.current_env(), "Сначала выполните deploy")
+                commands = {"status": ["ps", "-a"], "logs": ["logs", "--tail", "60"], "down": ["down"]}
+                compose("--profile", "*", *commands[cmd])
+                return
+            if cmd in ("init", "deploy"):
+                interactive = args.interactive or (not args.non_interactive and sys.stdin.isatty()
+                                                    and not (ROOT / "config.env").exists())
+                if cmd == "init" or interactive:
+                    init(interactive)
+                if cmd == "init":
+                    return
+                require((ROOT / "config.env").exists(), "Создайте config.env командой ./deploy.sh init")
+            cfg, rows = load()
+            plan(cfg, rows)
+            sys.stdout.flush()
+            if cmd == "deploy":
+                deploy(cfg, rows)
+                return
+            require(APPLIED.exists() and json.loads(APPLIED.read_text()) == cfg and host.current_env(),
+                    "Сначала выполните deploy с этим config.env")
+            if cmd == "proxy":
+                deploy(cfg, rows, proxy_only=True)
+            elif cmd == "settings":
+                write_claude_settings(cfg)
+                show_claude_path(cfg)
+            else:
+                verify(cfg, rows, cmd)
+    except UnicodeError:
+        sys.exit("Ошибка кодировки. Сохраните файлы в UTF-8")
+    except (ValueError, OSError, subprocess.SubprocessError, http.client.HTTPException) as exc:
+        sys.exit(f"Ошибка: {exc}")

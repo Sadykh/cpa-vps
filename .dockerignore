@@ -1,0 +1,6 @@
+**
+!Dockerfile
+!checks.py
+!build/
+!build/*/
+!build/*/app

@@ -1,0 +1,33 @@
+[
+  {
+    "name": "office",
+    "port": 10801,
+    "outbound": {
+      "protocol": "socks",
+      "settings": {
+        "address": "192.0.2.10",
+        "port": 1080,
+        "user": "REPLACE_USER",
+        "pass": "REPLACE_PASSWORD"
+      }
+    }
+  },
+  {
+    "name": "second",
+    "port": 10802,
+    "outbound": {
+      "protocol": "vless",
+      "settings": {
+        "address": "192.0.2.20",
+        "port": 443,
+        "id": "REPLACE_UUID",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "tls",
+        "tlsSettings": { "serverName": "REPLACE_SERVER_NAME" }
+      }
+    }
+  }
+]

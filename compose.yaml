@@ -1,0 +1,143 @@
+# Run ./deploy.sh deploy to prepare verified build inputs and select profiles.
+x-common: &common
+  restart: unless-stopped
+  pull_policy: never
+  user: "${CVPS_USER:-10001:10001}"
+  read_only: true
+  tmpfs:
+    - /tmp:mode=1777,nosuid,nodev,size=64m
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+x-health: &health
+  interval: 30s
+  start_period: 12s
+  start_interval: 2s
+  timeout: 5s
+  retries: 3
+
+x-panel-env: &panel-env
+  HTTP_PROXY: "${CVPS_PANEL_PROXY:-}"
+  HTTPS_PROXY: "${CVPS_PANEL_PROXY:-}"
+  NO_PROXY: "localhost,127.0.0.1,::1"
+  http_proxy: "${CVPS_PANEL_PROXY:-}"
+  https_proxy: "${CVPS_PANEL_PROXY:-}"
+  no_proxy: "localhost,127.0.0.1,::1"
+
+services:
+  cpa:
+    <<: *common
+    image: "${COMPOSE_PROJECT_NAME}-cpa:${CVPS_CPA:-local}"
+    build:
+      context: .
+      args: {ROLE: cpa}
+    working_dir: /var/lib/claude-vps/cpa
+    environment:
+      HOME: /var/lib/claude-vps/cpa
+    command: ["--config", "/var/lib/claude-vps/cpa/config.yaml"]
+    volumes:
+      - ./state/data/cpa:/var/lib/claude-vps/cpa
+    ports:
+      - "127.0.0.1:8317:8317"
+      - "127.0.0.1:18317:18317"
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python3", "/opt/checks.py", "cpa"]
+
+  # Only the processes sharing this network namespace can use Xray's loopback.
+  xray:
+    <<: *common
+    profiles: [xray]
+    network_mode: service:cpa
+    image: "${COMPOSE_PROJECT_NAME}-xray:${CVPS_XRAY:-local}"
+    build:
+      context: .
+      args: {ROLE: xray}
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python3", "/opt/checks.py", "xray"]
+    labels:
+      cvps.config: "${CVPS_XRAY_CONFIG:-}"
+    volumes:
+      - ./state/etc/xray.json:/etc/claude-vps/xray.json:ro
+    command: ["run", "-config", "/etc/claude-vps/xray.json"]
+
+  cpamp:
+    <<: *common
+    profiles: [cpamp]
+    network_mode: service:cpa
+    depends_on:
+      cpa: {condition: service_healthy}
+    image: "${COMPOSE_PROJECT_NAME}-cpamp:${CVPS_CPAMP:-local}"
+    build:
+      context: .
+      args: {ROLE: cpamp}
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python3", "/opt/checks.py", "cpamp"]
+    working_dir: /var/lib/claude-vps/cpamp
+    environment:
+      <<: *panel-env
+      HOME: /var/lib/claude-vps/cpamp
+      CPA_MANAGER_CONFIG: /etc/claude-vps/cpamp.json
+    labels:
+      cvps.config: "${CVPS_PANEL_CONFIG:-}"
+    volumes:
+      - ./state/data/cpamp:/var/lib/claude-vps/cpamp
+      - ./state/etc/cpamp.json:/etc/claude-vps/cpamp.json:ro
+      - ./state/etc/management.key:/etc/claude-vps/management.key:ro
+      - ./state/etc/admin.key:/etc/claude-vps/admin.key:ro
+
+  omc:
+    <<: *common
+    profiles: [omc]
+    network_mode: service:cpa
+    depends_on:
+      cpa: {condition: service_healthy}
+    image: "${COMPOSE_PROJECT_NAME}-omc:${CVPS_OMC:-local}"
+    build:
+      context: .
+      args: {ROLE: omc}
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python3", "/opt/checks.py", "omc"]
+    working_dir: /var/lib/claude-vps/omc
+    environment:
+      <<: *panel-env
+      HOME: /var/lib/claude-vps/omc
+      OMCPA_ENV_FILE: /etc/claude-vps/omc.env
+    labels:
+      cvps.config: "${CVPS_PANEL_CONFIG:-}"
+    volumes:
+      - ./state/data/omc:/var/lib/claude-vps/omc
+      - ./state/etc/omc.env:/etc/claude-vps/omc.env:ro
+
+  caddy:
+    <<: *common
+    profiles: [https]
+    depends_on:
+      cpa: {condition: service_healthy}
+    image: "${COMPOSE_PROJECT_NAME}-caddy:${CVPS_CADDY:-local}"
+    build:
+      context: .
+      args: {ROLE: caddy}
+    working_dir: /var/lib/claude-vps/caddy
+    environment:
+      HOME: /var/lib/claude-vps/caddy
+    labels:
+      cvps.config: "${CVPS_CADDY_CONFIG:-}"
+    command: ["run", "--config", "/etc/claude-vps/Caddyfile", "--adapter", "caddyfile"]
+    volumes:
+      - ./state/data/caddy:/var/lib/claude-vps/caddy
+      - ./state/etc/Caddyfile:/etc/claude-vps/Caddyfile:ro
+    ports:
+      - "80:8080"
+      - "443:8443"
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python3", "/opt/checks.py", "caddy"]
