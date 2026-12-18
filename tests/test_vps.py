@@ -107,7 +107,7 @@ class WizardTests(unittest.TestCase):
 
 
 class ClaudeSettingsTests(unittest.TestCase):
-    def test_api_url_and_telemetry(self):
+    def test_api_url_and_client_traffic(self):
         for api in ("", "api.test"):
             config = cfg(API_DOMAIN=api, PANEL_DOMAIN="panel.test", PANEL_ALLOW="192.0.2.1")
             profile = json.loads(s.claude_settings(config, 'key-"with-quotes"'))
@@ -115,9 +115,12 @@ class ClaudeSettingsTests(unittest.TestCase):
             self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], 'key-"with-quotes"')
             self.assertEqual(env["ANTHROPIC_BASE_URL"],
                              "https://api.test" if api else "http://127.0.0.1:8317")
-            for name in ("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "DISABLE_TELEMETRY",
-                         "DISABLE_ERROR_REPORTING"):
+            for name in ("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+                         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+                         "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL",
+                         "DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING"):
                 self.assertEqual(env[name], "1")
+            self.assertIs(profile["skipWebFetchPreflight"], True)
             self.assertNotIn("permissions", profile)
 
     def test_key_comes_only_from_access_and_is_checked(self):
