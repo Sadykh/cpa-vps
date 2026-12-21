@@ -41,6 +41,7 @@ def init(interactive=False):
 def plan(cfg, rows):
     omc = cfg["PANEL"] == "omc"
     print("Панель:", "Oh My CPA" if omc else "CLI Proxy API Management Center")
+    print("Часовой пояс CLIProxyAPI и Claude Code:", cfg["TIMEZONE"])
     page = "/" if omc else "/management.html"
     print("API: http://127.0.0.1:8317     UI: http://127.0.0.1:18317" + page)
     if cfg["API_DOMAIN"]:
@@ -106,7 +107,7 @@ def environment(cfg, rows, files, arch):
     roles = services(cfg, rows)
     profiles = ["https" if role == "caddy" else role for role in roles if role != "cpa"]
     values = {"COMPOSE_PROJECT_NAME": host.PROJECT, "COMPOSE_PROFILES": ",".join(profiles),
-              "CVPS_USER": host.USER}
+              "CVPS_USER": host.USER, "CVPS_TIMEZONE": cfg["TIMEZONE"]}
     if cfg["PANEL"] == "omc":
         values["CVPS_PANEL_PROXY"] = urls(rows).get(cfg["PANEL_PROXY"], "")
     for role in roles:
@@ -151,6 +152,8 @@ def check_network(items, roles):
 def verify(cfg, rows, command="verify"):
     items = containers()
     check_network(items, services(cfg, rows))
+    require("TZ=" + cfg["TIMEZONE"] in items["cpa"]["Config"]["Env"],
+            "Часовой пояс CLIProxyAPI не совпадает с планом. Выполните deploy")
     if cfg["PANEL"] == "omc":
         panel_proxy = urls(rows).get(cfg["PANEL_PROXY"], "")
         panel_env = items["omc"]["Config"]["Env"]

@@ -31,6 +31,7 @@ services:
     working_dir: /var/lib/claude-vps/cpa
     environment:
       HOME: /var/lib/claude-vps/cpa
+      TZ: "${CVPS_TIMEZONE:-UTC}"
     command: ["--config", "/var/lib/claude-vps/cpa/config.yaml"]
     volumes:
       - ./state/data/cpa:/var/lib/claude-vps/cpa

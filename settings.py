@@ -5,6 +5,7 @@ import os
 import re
 import stat
 from pathlib import Path
+from zoneinfo import available_timezones
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path("/var/lib/claude-vps")
@@ -12,7 +13,7 @@ STATE = ROOT / "state"
 DOMAIN = r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
 # CPA, panel, Caddy admin and local OAuth callback ports.
 RESERVED = {8317, 18317, 2019, 54545, 1455, 8085, 8787, 51121, 11451, 56268}
-FIELDS = {"PANEL", "PANEL_ALLOW", "PANEL_DOMAIN", "API_DOMAIN", "CPA_PROXY", "PANEL_PROXY"}
+FIELDS = {"PANEL", "PANEL_ALLOW", "PANEL_DOMAIN", "API_DOMAIN", "CPA_PROXY", "PANEL_PROXY", "TIMEZONE"}
 
 
 def require(ok, message):
@@ -88,6 +89,24 @@ def panel_allow(allow):
     return ",".join(nets)
 
 
+def system_timezone(etc=Path("/etc"), zone_root=Path("/usr/share/zoneinfo")):
+    # The system link takes precedence over a possibly stale Debian /etc/timezone.
+    localtime = etc / "localtime"
+    if localtime.is_symlink():
+        try:
+            return localtime.resolve(strict=True).relative_to(zone_root.resolve()).as_posix()
+        except (OSError, RuntimeError, ValueError):
+            pass
+    legacy = etc / "timezone"
+    if legacy.is_file():
+        name = legacy.read_text(encoding="utf-8").strip()
+        if name:
+            return name
+    if not localtime.exists():
+        return "UTC"
+    raise ValueError("Не удалось определить часовой пояс VPS. Укажите TIMEZONE в config.env")
+
+
 def parse_env(raw, rows):
     cfg = {}
     for i, line in enumerate(raw.splitlines(), 1):
@@ -97,7 +116,15 @@ def parse_env(raw, rows):
         require(sep and key in FIELDS and key not in cfg and not re.search(r"\s", value),
                 f"Проверьте config.env, строка {i}")
         cfg[key] = value
+    # Resolve once for both outputs and the applied state, including pre-TIMEZONE configs.
+    if cfg.get("TIMEZONE", "") in ("", "auto"):
+        cfg["TIMEZONE"] = system_timezone()
     require(set(cfg) == FIELDS, "Пропущены поля: " + ", ".join(sorted(FIELDS - cfg.keys())))
+    zone = cfg["TIMEZONE"]
+    # Some Linux tzdb installations list "localtime", which changes meaning on the Mac.
+    require(re.fullmatch(r"[A-Za-z0-9_+/-]+", zone) and zone not in {"localtime", "posixrules"}
+            and zone in available_timezones(),
+            "Проверьте TIMEZONE в config.env. Нужен auto или часовой пояс IANA, например Europe/Berlin")
     # Keep unattended upgrades working with the previous second-panel selection.
     if cfg["PANEL"] == "cpamp":
         cfg["PANEL"] = "management"
@@ -130,6 +157,7 @@ def claude_settings(cfg, client_key):
     domain = cfg["API_DOMAIN"]
     settings["env"]["ANTHROPIC_BASE_URL"] = f"https://{domain}" if domain else "http://127.0.0.1:8317"
     settings["env"]["ANTHROPIC_AUTH_TOKEN"] = client_key
+    settings["env"]["TZ"] = cfg["TIMEZONE"]
     return json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
 
 

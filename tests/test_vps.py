@@ -105,6 +105,61 @@ class WizardTests(unittest.TestCase):
         self.cli("init", "--interactive", answers=["", "", ""])
         self.assertIn("PANEL=management\n", self.config.read_text())
 
+    def test_timezone_survives_interactive_setup(self):
+        self.cli("init", "--non-interactive")
+        self.config.write_text(DEFAULT.replace("TIMEZONE=auto", "TIMEZONE=Asia/Tokyo"))
+        self.cli("init", "--interactive", answers=["2", "", ""])
+        self.assertIn("TIMEZONE=Asia/Tokyo\n", self.config.read_text())
+
+
+class TimezoneTests(unittest.TestCase):
+    def test_system_timezone_sources(self):
+        with tempfile.TemporaryDirectory() as work:
+            etc = Path(work)
+            zones = etc / "zoneinfo"
+            target = zones / "Europe/Berlin"
+            target.parent.mkdir(parents=True)
+            target.touch()
+            self.assertEqual(s.system_timezone(etc, zones), "UTC")
+            (etc / "timezone").write_text("Asia/Tokyo\n")
+            self.assertEqual(s.system_timezone(etc, zones), "Asia/Tokyo")
+            (etc / "localtime").symlink_to("zoneinfo/Europe/Berlin")
+            self.assertEqual(s.system_timezone(etc, zones), "Europe/Berlin")
+            (etc / "localtime").unlink()
+            (etc / "timezone").unlink()
+            (etc / "localtime").write_bytes(b"unknown")
+            with self.assertRaisesRegex(ValueError, "TIMEZONE"):
+                s.system_timezone(etc, zones)
+
+    def test_auto_and_legacy_config_feed_both_outputs(self):
+        for field in ("TIMEZONE=auto", "TIMEZONE=", ""):
+            with self.subTest(field=field), patch("settings.system_timezone", return_value="Asia/Tokyo") as detect:
+                config = s.parse_env(DEFAULT.replace("TIMEZONE=auto", field), [])
+                env = deploy.environment(config, [], {}, "amd64")
+                profile = json.loads(s.claude_settings(config, "client"))
+                self.assertEqual(env["CVPS_TIMEZONE"], "Asia/Tokyo")
+                self.assertEqual(profile["env"]["TZ"], env["CVPS_TIMEZONE"])
+                detect.assert_called_once_with()
+
+    def test_manual_zone_bypasses_detection(self):
+        with patch("settings.system_timezone") as detect:
+            for name in ("UTC", "Etc/GMT+5", "America/New_York"):
+                config = s.parse_env(DEFAULT.replace("TIMEZONE=auto", "TIMEZONE=" + name), [])
+                self.assertEqual(config["TIMEZONE"], name)
+            detect.assert_not_called()
+
+    def test_reject_invalid_zone(self):
+        for value in ("Mars/Olympus", "/etc/localtime", "../UTC", "right/UTC", "localtime", "posixrules",
+                      "Europe/Berlin#other", "${TZ}", "UTC\nTIMEZONE=Asia/Tokyo"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                s.parse_env(DEFAULT.replace("TIMEZONE=auto", "TIMEZONE=" + value), [])
+
+    def test_verify_rejects_mismatched_cpa_zone(self):
+        items = {"cpa": {"Config": {"Env": ["TZ=UTC"]}}}
+        with patch("deploy.containers", return_value=items), patch("deploy.check_network"), \
+                self.assertRaisesRegex(ValueError, "Часовой пояс"):
+            deploy.verify(cfg(TIMEZONE="Asia/Tokyo"), [])
+
 
 class ClaudeSettingsTests(unittest.TestCase):
     def test_api_url_and_client_traffic(self):
@@ -151,8 +206,9 @@ class ClaudeSettingsTests(unittest.TestCase):
                 self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 changes = {}
-                deploy.write_claude_settings(cfg(API_DOMAIN="api.test"), changes)
+                deploy.write_claude_settings(cfg(API_DOMAIN="api.test", TIMEZONE="Asia/Tokyo"), changes)
                 self.assertEqual(json.loads(path.read_text())["env"]["ANTHROPIC_AUTH_TOKEN"], "client-two")
+                self.assertEqual(json.loads(path.read_text())["env"]["TZ"], "Asia/Tokyo")
                 self.assertTrue(compose.call_args.kwargs["capture"])
                 self.assertNotIn("management", compose.call_args.args)
                 deploy.restore(changes)
@@ -282,6 +338,7 @@ class SettingsTests(unittest.TestCase):
             plan = run("plan")
             self.assertEqual(plan.returncode, 0, plan.stdout)
             self.assertIn("10801", plan.stdout)
+            self.assertIn(s.system_timezone(), plan.stdout)
             self.assertNotIn("do-not-print-me", plan.stdout)
             path.chmod(0o644)
             self.assertNotEqual(run("plan").returncode, 0)
@@ -352,8 +409,12 @@ class SettingsTests(unittest.TestCase):
                 command = ["docker", "compose", "-p", "cvps-test", "-f", "compose.yaml",
                            "--env-file", os.devnull, "config", "--format", "json"]
                 output = subprocess.check_output(command, cwd=s.ROOT, env={
-                    **os.environ, "COMPOSE_PROFILES": role + extra, "CVPS_PANEL_PROXY": s.urls(ROWS)["one"]})
+                    **os.environ, "COMPOSE_PROFILES": role + extra, "CVPS_PANEL_PROXY": s.urls(ROWS)["one"],
+                    "CVPS_TIMEZONE": "Asia/Tokyo", "TZ": "UTC"})
                 services = json.loads(output)["services"]
+                self.assertEqual(services["cpa"]["environment"]["TZ"], "Asia/Tokyo")
+                for name in services.keys() - {"cpa"}:
+                    self.assertNotIn("TZ", services[name].get("environment", {}))
                 self.assertEqual(set(services), {"cpa", role} | ({"caddy", "xray"} if extra else set()))
                 for name, service in services.items():
                     self.assertTrue(service["read_only"])

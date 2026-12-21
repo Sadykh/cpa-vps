@@ -24,7 +24,7 @@ cd /root/automation-vps
 
 ```bash
 apt-get update
-apt-get install -y ca-certificates curl python3
+apt-get install -y ca-certificates curl python3 tzdata
 ```
 
 Если на сервере уже работают Docker Engine, Buildx и Compose, пропустите следующий блок и перейдите к проверке версий. Для чистого сервера подключите официальный репозиторий Docker. Блок сам выбирает дистрибутив по `/etc/os-release`. Инструкции Docker для [Debian](https://docs.docker.com/engine/install/debian/) и [Ubuntu](https://docs.docker.com/engine/install/ubuntu/).
@@ -116,6 +116,14 @@ docker compose version
 
 Файл `.env` с [профилями Compose](https://docs.docker.com/compose/how-tos/profiles/) формируется автоматически. Меняйте только `config.env` и `outbounds.json`. После первого запуска доступны обычные команды `docker compose ps`, `docker compose logs --tail 60 cpa` и `docker compose up -d --wait`. Для применения изменений входных файлов используйте `./deploy.sh deploy`.
 
+### Часовой пояс CLIProxyAPI и Claude Code
+
+По умолчанию `TIMEZONE=auto` в `config.env`. Установщик на VPS читает системную ссылку `/etc/localtime`, затем при необходимости `/etc/timezone`. Если обоих файлов нет, используется UTC. Пустое значение и старый `config.env` без строки `TIMEZONE` тоже включают автоопределение.
+
+Чтобы закрепить конкретный пояс независимо от настроек VPS, укажите в `config.env` имя из базы IANA, например `TIMEZONE=Europe/Berlin` или `TIMEZONE=UTC`. Команда `./deploy.sh plan` покажет выбранный пояс.
+
+При смене пояса в системе или в `config.env` выполните `./deploy.sh deploy`. Установщик задаст `TZ` в контейнере `cpa` и запишет то же значение в `env.TZ` файла `state/claude/settings.json`. Запустите `./deploy.sh verify` для проверки контейнера. На Mac [обновите профиль Claude Code](#скачать-готовый-settingsjson) и перезапустите клиент. Системные настройки времени на VPS и Mac останутся прежними.
+
 ## Как устроена сеть
 
 ```text
@@ -200,7 +208,7 @@ ssh -N -L 127.0.0.1:18317:127.0.0.1:18317 -L 127.0.0.1:8317:127.0.0.1:8317 admin
 
 ### Скачать готовый settings.json
 
-При каждом полном `./deploy.sh deploy` установщик создаёт или обновляет на VPS **`state/claude/settings.json`** по [шаблону](examples/claude-settings.json). Он подставляет адрес API и первый клиентский ключ из `access.api-keys`, проверенный запросом к `/v1/models`. Файл имеет права 600.
+При каждом полном `./deploy.sh deploy` установщик создаёт или обновляет на VPS **`state/claude/settings.json`** по [шаблону](examples/claude-settings.json). Он подставляет [часовой пояс](#часовой-пояс-cliproxyapi-и-claude-code), адрес API и первый клиентский ключ из `access.api-keys`, проверенный запросом к `/v1/models`. Файл имеет права 600.
 
 | Как подключаетесь | Значение `ANTHROPIC_BASE_URL` |
 |---|---|
@@ -223,7 +231,7 @@ ssh -N -L 127.0.0.1:18317:127.0.0.1:18317 -L 127.0.0.1:8317:127.0.0.1:8317 admin
 CLAUDE_CONFIG_DIR="$HOME/.claude-vps" claude
 ```
 
-Если изменили ключи в панели или обновили шаблон, выполните на VPS `./deploy.sh settings`. Команда заново создаст файл без перезапуска контейнеров. При смене домена выполните `./deploy.sh deploy`. Ручные правки файла на VPS при следующей генерации заменяются.
+Если изменили ключи в панели или обновили шаблон, выполните на VPS `./deploy.sh settings`. Команда заново создаст файл без перезапуска контейнеров. При смене домена или часового пояса выполните `./deploy.sh deploy`. Ручные правки файла на VPS при следующей генерации заменяются.
 
 **Локальный профиль автоматически не обновляется.** Перенесите изменившиеся поля из `state/claude/settings.json` в свой `settings.json` и перезапустите Claude Code. Для перехода со старого шаблона добавьте две переменные `CLAUDE_CODE_DISABLE_…` в `env` и поле `skipWebFetchPreflight` рядом с `env`, как в примере ниже.
 
@@ -253,6 +261,7 @@ CLAUDE_CONFIG_DIR="$HOME/.claude-vps" claude
   "env": {
     "ANTHROPIC_BASE_URL": "https://api.example.org",
     "ANTHROPIC_AUTH_TOKEN": "<КЛЮЧ_ШЛЮЗА>",
+    "TZ": "Europe/Berlin",
     "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
     "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL": "1",
@@ -262,7 +271,7 @@ CLAUDE_CONFIG_DIR="$HOME/.claude-vps" claude
 }
 ```
 
-Замените адрес и `<КЛЮЧ_ШЛЮЗА>` своими значениями. В nano нажмите Ctrl+O, Enter и Ctrl+X. Ключ хранится в файле открытым текстом. Не добавляйте его в проектный `.claude/settings.json`, репозиторий или файл примера. Ограничьте доступ и проверьте JSON без вывода ключа на экран.
+Замените адрес и `<КЛЮЧ_ШЛЮЗА>` своими значениями. Для `TZ` возьмите пояс из вывода `./deploy.sh plan` на VPS. В nano нажмите Ctrl+O, Enter и Ctrl+X. Ключ хранится в файле открытым текстом. Не добавляйте его в проектный `.claude/settings.json`, репозиторий или файл примера. Ограничьте доступ и проверьте JSON без вывода ключа на экран.
 
 ```bash
 settings_file="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
@@ -286,6 +295,7 @@ python3 -m json.tool "$settings_file" >/dev/null
 
 | Поле в `env` | Что меняет значение из примера |
 |---|---|
+| `TZ` | Задаёт часовой пояс Claude Code и запускаемых им команд. В готовом файле совпадает с поясом контейнера CPA |
 | `API_TIMEOUT_MS` | До 600 000 мс на получение заголовков ответа API. Длительность потока после получения заголовков этим значением не ограничивается |
 | `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS` | Стандартный и максимальный тайм-ауты команд оболочки в 10 минут |
 | `MCP_TIMEOUT`, `MCP_TOOL_TIMEOUT` | 30 секунд на запуск MCP-сервера и 10 минут на выполнение инструмента |
@@ -461,7 +471,7 @@ git pull --ff-only origin master &&
 
 Для обычного обновления запускать `./deploy.sh down` заранее не нужно. При пересоздании контейнеров возможен краткий перерыв в работе.
 
-После обновления проверьте, что у контейнеров статус `healthy`, а `verify` вывел `OK`. Если поменялись шаблон Claude Code, адрес API или ключ, обновите [локальный профиль Claude Code](#скачать-готовый-settingsjson) из заново созданного `state/claude/settings.json`.
+После обновления проверьте, что у контейнеров статус `healthy`, а `verify` вывел `OK`. Если поменялись шаблон Claude Code, часовой пояс, адрес API или ключ, обновите [локальный профиль Claude Code](#скачать-готовый-settingsjson) из заново созданного `state/claude/settings.json`.
 
 **Если обновление прервалось**, проверьте `git status`, `./deploy.sh status` и `./deploy.sh logs`. После устранения причины повторите `./deploy.sh deploy --non-interactive` и `./deploy.sh verify`. При возврате к предыдущему коммиту учитывайте, что Git не восстанавливает базы и токены. Если новая версия изменила формат данных, понадобится копия, сделанная до обновления.
 
