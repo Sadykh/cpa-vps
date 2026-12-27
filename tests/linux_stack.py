@@ -55,11 +55,16 @@ METRICS_ALLOW=127.0.0.1""", rows)
                        check=True, stderr=subprocess.PIPE)
         host.atomic(etc / "nginx" / (name + ".crt"), (root/"cert").read_bytes(), service=True)
         host.atomic(etc / "nginx" / (name + ".key"), (root/"key").read_bytes(), service=True)
-    env = deploy.environment(cfg, rows, {}, host.architecture()) | {"COMPOSE_PROJECT_NAME": project}
+    platform = os.environ.get("DOCKER_DEFAULT_PLATFORM", "linux/" + host.architecture())
+    assert platform in ("linux/amd64", "linux/arm64")
+    arch = platform.split("/")[1]
+    env = deploy.environment(cfg, rows, {}, arch) | {"COMPOSE_PROJECT_NAME": project}
+    env["CVPS_MANAGEMENT"] = host.image_tag("management", arch)
     for key in ("nginx", "node-exporter"):
         subprocess.run(["docker", "pull", env["CVPS_" + key.upper().replace("-", "_")]],
                        check=True, stdout=subprocess.DEVNULL)
     template = (ROOT / "compose.host.yaml").read_text().replace("  network_mode: host\n", "  network_mode: service:lab\n")
+    template = template.replace("x-common: &common\n", f"x-common: &common\n  platform: {platform}\n")
     template = template.replace("    pid: host\n", "").replace("    volumes:\n      - /:/host:ro,rslave\n", "")
     template = template.replace("--path.rootfs=/host", "--path.rootfs=/")
     template = template.replace("services:\n", """services:
@@ -88,7 +93,7 @@ METRICS_ALLOW=127.0.0.1""", rows)
         assert result == str(status), (domain, status, result)
 
     try:
-        compose("build", "--quiet", "cpa", "omc", "xray", "management", capture=True)
+        compose("--profile", "*", "build", "--quiet", "cpa", "omc", "xray", "management", capture=True)
         for panel in ("omc", "management"):
             if panel == "management":
                 compose("--profile", "*", "rm", "-sf", "omc")
