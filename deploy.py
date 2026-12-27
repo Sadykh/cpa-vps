@@ -1,8 +1,10 @@
 """Prepare an installation and reconcile one local Docker Compose project."""
 import argparse
+from collections import Counter
 import hashlib
 import http.client
 import json
+import re
 import secrets
 import subprocess
 import sys
@@ -59,10 +61,10 @@ def init(interactive=False):
         print("Обновлён", path.name)
 
 
-def preview(cfg, rows):
+def preview(cfg, rows, migration=False):
     previous = host.current_env()
     before = previous.get("CVPS_MODE", "legacy")
-    if previous and before != cfg["DEPLOY_MODE"]:
+    if migration or previous and before != cfg["DEPLOY_MODE"]:
         print("Смена режима", before, "→", cfg["DEPLOY_MODE"], "требует явной миграции и копии.")
         print("Меняются сетевой режим, привязки CPA и панели. Публичный Caddy заменяется Nginx.")
     try:
@@ -178,6 +180,7 @@ def environment(cfg, rows, files, arch):
         values["CVPS_PANEL_PROXY"] = urls(rows).get(cfg["PANEL_PROXY"], "")
     if cfg["DEPLOY_MODE"] == "host":
         values["CVPS_MODE"] = "host"
+        values["COMPOSE_FILE"] = "compose.host.yaml"
         values.update(CVPS_UID=str(host.UID), CVPS_GID=str(host.GID))
     for role in roles:
         values["CVPS_" + role.upper().replace("-", "_")] = host.image_tag(role, arch, cfg["DEPLOY_MODE"])
@@ -196,9 +199,13 @@ def containers():
     return {item["Config"]["Labels"]["com.docker.compose.service"]: item for item in result}
 
 
-def check_network(items, roles, cfg=None, rows=()):
-    require(set(items) == set(roles), "Неверный набор контейнеров. Выполните deploy")
+def check_network(items, roles, cfg=None, rows=(), proxy_only=False):
+    missing, extra = set(roles) - set(items), set(items) - set(roles)
+    require(not missing and not extra, "Проверьте контейнеры. Отсутствуют: "
+            + ", ".join(sorted(missing)) + ". Лишние: " + ", ".join(sorted(extra)))
     for role, item in items.items():
+        if proxy_only and role not in ("cpa", "xray", cfg["PANEL"]):
+            continue
         require(item["State"]["Running"] and not item["State"]["Restarting"]
                 and item["State"].get("Health", {}).get("Status") == "healthy",
                 f"Контейнер {role} не готов. Проверьте ./deploy.sh status и ./deploy.sh logs")
@@ -221,15 +228,14 @@ def check_network(items, roles, cfg=None, rows=()):
         require(mode != "host" and (config.get("PortBindings") or {}) == expected,
                 f"Неожиданная публикация портов у {role}")
 
-
     if cfg and cfg["DEPLOY_MODE"] == "host":
-        errors = preflight.port_errors(cfg, rows, items, verify=True)
+        errors = preflight.port_errors(cfg, rows, items, verify=True, proxy_only=proxy_only)
         require(not errors, "\n".join(errors))
 
 
-def verify(cfg, rows, command="verify"):
+def verify(cfg, rows, command="verify", *, proxy_only=False):
     items = containers()
-    check_network(items, services(cfg, rows), cfg, rows)
+    check_network(items, services(cfg, rows), cfg, rows, proxy_only)
     require("TZ=" + cfg["TIMEZONE"] in items["cpa"]["Config"]["Env"],
             "Часовой пояс CLIProxyAPI не совпадает с планом. Выполните deploy")
     if cfg["PANEL"] == "omc":
@@ -239,9 +245,9 @@ def verify(cfg, rows, command="verify"):
                 "Проверьте PANEL_PROXY и выполните deploy")
     for path, value in rendered(cfg, rows).items():
         require(path.is_file() and path.read_text() == value, f"Изменён {path.name}. Выполните deploy")
-    if "nginx" in items:
+    if not proxy_only and "nginx" in items:
         tls.verify(cfg)
-    if "node-exporter" in items:
+    if not proxy_only and "node-exporter" in items:
         exporter = items["node-exporter"]
         require(exporter["HostConfig"]["PidMode"] == "host"
                 and any(m["Source"] == "/" and m["Destination"] == "/host"
@@ -336,6 +342,8 @@ def show_claude_path(cfg):
 
 def deploy(cfg, rows, proxy_only=False, *, migrate=False):
     previous = host.current_env()
+    require(previous.get("COMPOSE_PROJECT_NAME", host.PROJECT) == host.PROJECT,
+            "Имя действующего проекта отличается. Проверьте путь установки и .env")
     mode = cfg["DEPLOY_MODE"]
     applied = json.loads(APPLIED.read_text()) if APPLIED.exists() else {}
     was = (previous.get("CVPS_MODE", "legacy") if previous else
@@ -345,7 +353,7 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
     require(cfg["REMNA_NODE_ENABLED"] != "true", "Нода требует проверки A2 на стенде. Установка отключена")
     old = containers() if previous else {}
     if migrate:
-        require(previous and old and "cpamp" not in old, "Нужна работающая установка legacy. Сначала обновите её")
+        require(previous and "cpa" in old and "cpamp" not in old, "Нужна работающая установка legacy. Сначала обновите её")
     if mode == "host":
         errors = preflight.inspect(cfg, rows, old, proxy_only)
         require(not errors, "\n".join(errors))
@@ -416,7 +424,7 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
         start(roles, proxy_only)
         if "nginx" in old and "nginx" in roles and any(p.parent == tls.ETC for p in changes):
             tls.reload_nginx()
-        verify(cfg, rows, "apply")
+        verify(cfg, rows, "apply", proxy_only=proxy_only)
         if not proxy_only:
             write_claude_settings(cfg, changes)
             target = STATE / "prometheus.yml"
@@ -469,16 +477,41 @@ def check_backup(path):
             "Не совпала контрольная сумма копии. См. BACKUP.md")
 
 
+def diagnostics():
+    # Upstream logs can contain credentials, full OAuth URLs and provider responses.
+    # Limit output to known severity names, status codes and diagnostic categories.
+    for role, item in sorted(containers().items()):
+        result = subprocess.run(["docker", "logs", "--tail", "60", item["Id"]],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True)
+        summary = Counter()
+        for line in result.stdout.decode(errors="replace").splitlines():
+            match = re.search(r"\b(panic|fatal|error|warn(?:ing)?|info|debug)\b", line, re.I)
+            level = match.group().lower() if match else "other"
+            status = re.search(r"(?:HTTP/\d(?:\.\d)?[\"]? +|\| *)([1-5]\d{2})\b", line)
+            if status:
+                level += " HTTP " + status.group(1)
+            for reason in ("connection refused", "permission denied", "timeout", "address already in use",
+                           "certificate has expired", "no such host", "no space left on device"):
+                if reason in line.lower():
+                    level += " " + reason
+                    break
+            summary[level] += 1
+        print(role, ", ".join(f"{key} × {count}" for key, count in summary.items()) or "нет записей")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="./deploy.sh", description="CLIProxyAPI в Docker Compose")
     parser.add_argument("command", choices=["init", "plan", "deploy", "settings", "proxy", "verify", "exits",
                                             "status", "logs", "down", "migrate", "renew"])
+    parser.add_argument("--migrate", action="store_true", help="предпросмотр перехода на host в plan")
     parser.add_argument("--backup", type=Path, help="архив age для migrate")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--interactive", action="store_true", help="повторно выбрать панель и домены")
     mode.add_argument("--non-interactive", action="store_true", help="пропустить вопросы при установке")
     args = parser.parse_args()
     cmd = args.command
+    if args.migrate and cmd != "plan":
+        parser.error("--migrate доступен только для plan")
     if args.backup and cmd != "migrate":
         parser.error("--backup доступен только для migrate")
     if cmd not in ("init", "deploy") and (args.interactive or args.non_interactive):
@@ -486,15 +519,21 @@ def main():
     try:
         if cmd == "plan":
             cfg, rows = load()
+            if args.migrate:
+                require(cfg["DEPLOY_MODE"] == "legacy", "Режим host уже выбран")
+                cfg = parse_env(migration_settings(private(ROOT / "config.env")), rows)
             plan(cfg, rows)
-            preview(cfg, rows)
+            preview(cfg, rows, args.migrate)
             return
         with host.lock():
             if cmd in ("status", "logs", "down"):
                 require(host.current_env(), "Сначала выполните deploy")
                 if cmd == "down":
                     remove_legacy_panel(containers())
-                commands = {"status": ["ps", "-a"], "logs": ["logs", "--tail", "60"], "down": ["down"]}
+                if cmd == "logs":
+                    diagnostics()
+                    return
+                commands = {"status": ["ps", "-a"], "down": ["down"]}
                 compose("--profile", "*", *commands[cmd])
                 return
             if cmd in ("init", "deploy"):

@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -93,6 +94,7 @@ class Options(unittest.TestCase):
 
 
 class HostNetwork(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("docker"), "Requires Docker CLI")
     def test_compose_host(self):
         for role in ("omc", "management"):
             for extra in ("", ",xray"):
@@ -204,6 +206,7 @@ class FixedSource(unittest.TestCase):
 
 
 class Monitoring(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("docker"), "Requires Docker CLI")
     def test_components_and_snippet(self):
         cfg = config(**METRICS)
         self.assertIn('"m.test:443"', s.prometheus(cfg))
@@ -227,3 +230,113 @@ class Monitoring(unittest.TestCase):
         self.assertIn("--web.listen-address=127.0.0.1:9100", exporter["command"])
         self.assertNotIn("depends_on", services["nginx"])
         self.assertNotIn("depends_on", exporter)
+
+
+class Operations(unittest.TestCase):
+    def test_log_summary_omits_raw_data(self):
+        result = subprocess.CompletedProcess([], 0, stdout=b"ERROR 401 token=private-key\nhttps://user:pass@proxy.test\n")
+        with patch("deploy.containers", return_value={"cpa": {"Id": "id"}}), \
+                patch("subprocess.run", return_value=result), patch("builtins.print") as log:
+            deploy.diagnostics()
+            self.assertIn("error", str(log.call_args))
+            self.assertNotIn("private-key", str(log.call_args))
+            self.assertNotIn("proxy.test", str(log.call_args))
+
+    def test_proxy_only_never_removes_other_components(self):
+        with patch("deploy.containers", return_value=dict.fromkeys(["nginx", "node-exporter", "xray", "cpa"])), \
+                patch("deploy.compose") as compose:
+            deploy.start(["cpa"], True)
+            compose.assert_called_once_with("--profile", "*", "rm", "-sf", "xray")
+            compose.reset_mock()
+            deploy.start(["xray", "cpa"], True)
+            self.assertEqual(compose.call_count, 1)
+            self.assertEqual(compose.call_args.args[-2:], ("--no-deps", "xray"))
+
+    def test_backup_integrity(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "vps.tar.gz.age"
+            path.write_text("age-encryption.org/v1\n")
+            checksums = path.parent / "SHA256SUMS"
+            checksums.write_text(f"{host.digest(path)}  {path.name}\n")
+            deploy.check_backup(path)
+            path.write_text("age-encryption.org/v1\nchanged")
+            with self.assertRaisesRegex(ValueError, "сумма"):
+                deploy.check_backup(path)
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("ss"), "Requires Linux iproute2")
+    def test_linux_ss_detects_conflict(self):
+        import socket
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            port = sock.getsockname()[1]
+            self.assertIn(("tcp", "127.0.0.1", port, {os.getpid()}), list(preflight.listeners()))
+            errors = preflight.port_errors(config(), [dict(ROWS[0], port=port)], {})
+            self.assertTrue(any(str(port) in msg and "xray" in msg for msg in errors))
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "Requires PyYAML")
+    def test_cutover_and_rollback(self):
+        from contextlib import ExitStack
+        for fail in (True, False):
+            with self.subTest(fail=fail), ExitStack() as stack:
+                root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                state = root / "state"
+                data = state / "data"
+                cpa = data / "cpa/config.yaml"
+                cpa.parent.mkdir(parents=True)
+                etc = state / "etc"
+                etc.mkdir()
+                old_yaml = s.initial_cpa("id", "management", "client", "") + "# user\n"
+                cpa.write_text(old_yaml)
+                raw = DEFAULT.replace("DEPLOY_MODE=host\n", "")
+                host.atomic(root / "config.env", raw)
+                old_env = host.render_env({"COMPOSE_PROFILES": "management"})
+                host.atomic(root / ".env", old_env)
+                for module, name, value in [(deploy, "STATE", state), (deploy, "ROOT", root),
+                                            (deploy, "ETC", etc), (deploy, "DATA", data),
+                                            (deploy, "APPLIED", state / "applied.json"),
+                                            (deploy, "ENV", root / ".env"), (host, "ENV", root / ".env")]:
+                    stack.enter_context(patch.object(module, name, value))
+                for func in ["deploy.prepare", "deploy.write_claude_settings", "host.build", "builtins.print"]:
+                    stack.enter_context(patch(func))
+                stack.enter_context(patch("host.architecture", return_value="arm64"))
+                stack.enter_context(patch("preflight.inspect", return_value=[]))
+                stack.enter_context(patch("deploy.containers", return_value={"cpa": {}, "management": {}}))
+                compose = stack.enter_context(patch("deploy.compose"))
+                start = stack.enter_context(patch("deploy.start"))
+                stack.enter_context(patch("deploy.verify", side_effect=ValueError("test") if fail else None))
+                cfg = config(PANEL="management")
+                if fail:
+                    with self.assertRaisesRegex(ValueError, "test"):
+                        deploy.deploy(cfg, [], migrate=True)
+                    self.assertEqual(cpa.read_text(), old_yaml)
+                    self.assertEqual((root / ".env").read_text(), old_env)
+                    self.assertEqual((root / "config.env").read_text(), raw)
+                    self.assertFalse(deploy.APPLIED.exists())
+                    self.assertEqual(start.call_count, 2)
+                else:
+                    deploy.deploy(cfg, [], migrate=True)
+                    self.assertEqual(cpa.read_text(), old_yaml.replace("0.0.0.0", "127.0.0.1"))
+                    self.assertEqual(host.current_env()["CVPS_MODE"], "host")
+                    self.assertEqual(json.loads(deploy.APPLIED.read_text()), cfg)
+                    self.assertEqual(start.call_count, 1)
+                self.assertEqual(compose.call_args_list[0].args, ("config", "--quiet"))
+                self.assertEqual(compose.call_args_list[1].args, ("--profile", "*", "down"))
+                self.assertFalse((state / "candidate.env").exists())
+
+    def test_dns_and_public_dual_stack(self):
+        cfg = config(API_DOMAIN="api.test")
+        ports = [("tcp", "127.0.0.1", 8317, {1}), ("tcp", "127.0.0.1", 18317, {2})]
+        ports += [("tcp", addr, p, {3}) for p in (80, 443) for addr in ("0.0.0.0", "::")]
+        with patch("preflight.role_pids", return_value={1: "cpa", 2: "omc", 3: "nginx"}), \
+                patch("preflight.listeners", return_value=ports):
+            self.assertFalse(preflight.port_errors(cfg, [], {}, verify=True))
+            ports.pop()
+            self.assertIn("IPv6", preflight.port_errors(cfg, [], {}, verify=True)[0])
+
+    def test_legacy_and_host_compose_file(self):
+        with patch("host.run") as run:
+            for mode in ("host", "legacy"):
+                with patch("host.current_env", return_value={"CVPS_MODE": mode}):
+                    host.compose("ps")
+                    self.assertEqual(run.call_args.args[3], "compose.host.yaml" if mode == "host" else "compose.yaml")

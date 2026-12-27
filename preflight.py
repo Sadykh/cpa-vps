@@ -1,4 +1,5 @@
 """Read-only inventory of local Linux network resources."""
+import importlib.util
 import ipaddress
 import json
 import os
@@ -10,7 +11,7 @@ import sys
 from pathlib import Path
 
 import host
-from settings import OAUTH, domains, endpoint
+from settings import OAUTH, STATE, domains, endpoint
 
 
 def addresses():
@@ -51,11 +52,11 @@ def role_pids(items):
     return owners
 
 
-def published(items, port, pids):
+def published(items, port, addr, pids):
     # A legacy docker-proxy is owned by dockerd, outside the project's PID trees.
     if not items or not pids or not all(Path(f"/proc/{pid}/comm").read_text().strip() == "docker-proxy" for pid in pids):
         return False
-    return any(binding["HostPort"] == str(port)
+    return any(binding["HostPort"] == str(port) and (binding["HostIp"] or addr) == addr
                for item in items.values() if item["State"]["Running"]
                for bindings in (item["HostConfig"].get("PortBindings") or {}).values()
                for binding in bindings or [])
@@ -77,6 +78,9 @@ def expected(cfg, rows):
 
 def port_errors(cfg, rows, items, *, verify=False, proxy_only=False):
     want = expected(cfg, rows)
+    if proxy_only:
+        want = {p: role for p, role in want.items() if role in ("xray", "cpa", cfg["PANEL"])}
+    public = {p: set() for p, role in want.items() if role == "nginx"}
     owners = role_pids(items)
     missing = set(want)
     errors = []
@@ -88,18 +92,22 @@ def port_errors(cfg, rows, items, *, verify=False, proxy_only=False):
         if port not in want and not oauth:
             continue
         role = want.get(port, "cpa")
-        if proxy_only and role != "xray":
-            continue
         found = {owners.get(pid) for pid in pids}
         missing.discard(port)
-        if not verify and published(items, port, pids):
+        if not verify and published(items, port, addr, pids):
             continue
-        if not pids or None in found or (verify and found != {role}):
+        switch = not verify and port == 18317 and found <= {"omc", "management"}
+        if not pids or (not switch and found != {role}):
             errors.append(f"{proto} {addr}:{port} — посторонний или неизвестный владелец, нужен {role}")
             continue
+        if port in public:
+            public[port].add(addr)
         if verify and (proto != "tcp" or (role not in ("nginx", "remnanode") and addr != "127.0.0.1")):
             errors.append(f"{role} — недопустимый слушатель {proto} {addr}:{port}")
     if verify:
+        for port, bindings in public.items():
+            if bindings != {"0.0.0.0", "::"}:
+                errors.append(f"nginx — нужны IPv4 и IPv6 на TCP {port}")
         errors.extend(f"{want[p]} не слушает TCP {p}" for p in sorted(missing))
     return errors
 
@@ -130,8 +138,17 @@ def address_errors(cfg, rows, assigned, proxy_only=False):
 
 
 def inspect(cfg, rows, items, proxy_only=False):
-    missing = [exe for exe in ("docker", "ip", "ss", "curl") if not shutil.which(exe)]
-    if sys.platform != "linux" or missing:
-        return ["Для проверки на Linux нужны Docker Compose и iproute2. Нет: " + ", ".join(missing)]
-    return (address_errors(cfg, rows, addresses(), proxy_only)
-            + port_errors(cfg, rows, items, proxy_only=proxy_only))
+    needed = ["docker", "ip", "ss", "curl"]
+    if cfg["DEPLOY_MODE"] == "host" and not proxy_only and any(
+            not (STATE / "certificates" / name).is_dir() for name in domains(cfg)):
+        needed.append("certbot")
+    missing = [exe for exe in needed if not shutil.which(exe)]
+    if cfg["DEPLOY_MODE"] == "host" and not importlib.util.find_spec("yaml"):
+        missing.append("python3-yaml")
+    errors = ["Нет зависимостей: " + ", ".join(missing)] if missing else []
+    if sys.platform != "linux":
+        return errors + ["Проверка адресов и владельцев портов требует Linux"]
+    if not {"ss", "ip", "docker"}.intersection(missing):
+        errors += address_errors(cfg, rows, addresses(), proxy_only)
+        errors += port_errors(cfg, rows, items, proxy_only=proxy_only)
+    return errors

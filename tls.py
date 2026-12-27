@@ -20,9 +20,10 @@ def issue(name):
     if supplied.exists():
         return (supplied / "fullchain.pem").read_text(), private(supplied / "privkey.pem")
     host.directory(ACME)
+    # Certbot creates public HTTP-01 challenges as root. The private ACME parent stays 0700.
     host.run("certbot", "certonly", "--webroot", "-w", WEB, "--config-dir", ACME / "config",
              "--work-dir", ACME / "work", "--logs-dir", ACME / "logs", "--cert-name", name, "-d", name,
-             "--non-interactive", "--agree-tos", "--register-unsafely-without-email", "--keep-until-expiring")
+             "--non-interactive", "--agree-tos", "--register-unsafely-without-email", "--keep-until-expiring", umask=0o022)
     live = ACME / "config/live" / name
     return (live / "fullchain.pem").read_text(), (live / "privkey.pem").read_text()
 
