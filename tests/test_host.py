@@ -324,6 +324,16 @@ class Operations(unittest.TestCase):
                 self.assertEqual(compose.call_args_list[1].args, ("--profile", "*", "down"))
                 self.assertFalse((state / "candidate.env").exists())
 
+    def test_nginx_validation_does_not_bind_live_ports(self):
+        import tls
+        with patch("host.current_env", return_value={"CVPS_NGINX": "pinned"}), patch("host.run") as run:
+            tls.test_active()
+            args = run.call_args.args
+            self.assertEqual(args[args.index("--network") + 1], "none")
+            self.assertIn("--ambient-caps=+net_bind_service", args)
+            self.assertIn("pinned", args)
+            self.assertEqual(args[-1], "-t")
+
     def test_dns_and_public_dual_stack(self):
         cfg = config(API_DOMAIN="api.test")
         ports = [("tcp", "127.0.0.1", 8317, {1}), ("tcp", "127.0.0.1", 18317, {2})]

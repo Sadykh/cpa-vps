@@ -398,13 +398,18 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
         if mode == "host":
             errors = preflight.inspect(cfg, rows, old, proxy_only)
             require(not errors, "\n".join(errors))
+        certs = None
+        if migrate and "nginx" in roles and all((STATE / "certificates" / name).is_dir() for name in domains(cfg)):
+            # Validate supplied keys before interrupting an existing Caddy.
+            certs = tls.stage(cfg, env["CVPS_NGINX"], False)
         if migrate:
             stopped = True
             compose("--profile", "*", "down")
             require(path_cpa.read_bytes().decode() == original, "Конфиг CPA изменился во время миграции")
         if "nginx" in roles and not proxy_only:
             live = old.get("nginx", {}).get("State", {}).get("Running", False)
-            certs = tls.stage(cfg, env["CVPS_NGINX"], live)
+            if certs is None:
+                certs = tls.stage(cfg, env["CVPS_NGINX"], live)
             tls.publish(certs, changes)
         if mode == "host" and local != original:
             changes[path_cpa] = original

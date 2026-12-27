@@ -66,14 +66,20 @@ def stage(cfg, image, live):
     return {ETC / name: value for name, value in files.items()}
 
 
+def test_active():
+    # docker exec --user drops NET_BIND_SERVICE. Use the same setpriv entrypoint
+    # as the master, in a disposable namespace without the live sockets.
+    host.run(*command(host.current_env()["CVPS_NGINX"], ETC))
+
+
 def reload_nginx():
-    host.compose("exec", "-T", "--user", host.USER, "nginx", "nginx", "-t", "-c", "/etc/cvps/nginx.conf")
+    test_active()
     host.compose("exec", "-T", "--user", host.USER, "nginx", "nginx", "-c", "/etc/cvps/nginx.conf", "-s", "reload")
 
 
 def verify(cfg):
     require((ETC / "nginx.conf").read_text() == nginx(cfg), "Изменён nginx.conf. Выполните deploy")
-    host.compose("exec", "-T", "--user", host.USER, "nginx", "nginx", "-t", "-c", "/etc/cvps/nginx.conf")
+    test_active()
     for role in ("cpa", "metrics"):
         if (role == "cpa" and (cfg["PANEL_DOMAIN"] or cfg["API_DOMAIN"])) or (
                 role == "metrics" and cfg["METRICS_ENABLED"] == "true"):
