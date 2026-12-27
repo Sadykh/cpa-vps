@@ -115,20 +115,29 @@ def verify(cfg):
             host.compose("exec", "-T", "--user", host.USER, "nginx", "sh", "-ec",
                          f'test -S /run/proxy/{role}.sock && test "$(stat -c %a /run/proxy)" = 700')
     for name in domains(cfg):
-        # Renewal of unrelated domains must not depend on the inbound node.
-        if name != cfg["REMNA_NODE_DOMAIN"]:
-            check_certificate(name)
+        # Test the stub directly during renewal, even with the node offline.
+        check_certificate(name, stub=name == cfg["REMNA_NODE_DOMAIN"])
 
 
-def check_certificate(name):
+def check_certificate(name, *, stub=False):
     context = ssl.create_default_context()
     leaf = (ETC / (name + ".crt")).read_text().split("-----END CERTIFICATE-----")[0]
     expected = ssl.PEM_cert_to_DER_cert(leaf + "-----END CERTIFICATE-----")
     for _ in range(20):
-        with socket.create_connection(("127.0.0.1", 443), timeout=4) as client:
-            with context.wrap_socket(client, server_hostname=name) as sock:
-                if sock.getpeercert(binary_form=True) == expected:
-                    break
+        with socket.socket(socket.AF_UNIX if stub else socket.AF_INET) as client:
+            client.settimeout(4)
+            try:
+                if stub:
+                    client.connect(str(RUN / "stub/stub.sock"))
+                    client.sendall(b"PROXY TCP4 127.0.0.1 127.0.0.1 12345 443\r\n")
+                else:
+                    client.connect(("127.0.0.1", 443))
+                with context.wrap_socket(client, server_hostname=name) as sock:
+                    if sock.getpeercert(binary_form=True) == expected:
+                        break
+            except (FileNotFoundError, ConnectionError):
+                # The new workers may not have opened the stub socket yet.
+                pass
         time.sleep(0.25)
     else:
         raise ValueError(f"Nginx не применил сертификат {name}")
