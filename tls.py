@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import host
+import renewal
 from reverse_proxy import nginx
 from settings import STATE, domains, private, require
 
@@ -79,7 +80,7 @@ def stage(cfg, image, live):
         helper = None
         files = {"nginx.conf": nginx(cfg)}
         try:
-            if not live and any(not (STATE / "certificates" / n).exists() for n in domains(cfg)):
+            if not live and renewal.acme_domains(cfg):
                 host.atomic(tmp / "nginx.conf", nginx(cfg, True), service=True)
                 host.run(*command(image, tmp))
                 helper = host.run(*command(image, tmp, bootstrap=True), capture=True).strip()

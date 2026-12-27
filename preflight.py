@@ -11,7 +11,8 @@ import sys
 from pathlib import Path
 
 import host
-from settings import OAUTH, STATE, domains, endpoint
+import renewal
+from settings import OAUTH, domains, endpoint
 
 
 def addresses():
@@ -141,17 +142,24 @@ def address_errors(cfg, rows, assigned, proxy_only=False):
 
 def inspect(cfg, rows, items, proxy_only=False):
     needed = ["docker", "ip", "ss", "curl"]
-    if cfg["DEPLOY_MODE"] == "host" and not proxy_only and any(
-            not (STATE / "certificates" / name).is_dir() for name in domains(cfg)):
-        needed.append("certbot")
-    if not proxy_only and cfg["REMNA_NODE_ENABLED"] == "true":
-        needed.extend(["nft", "systemctl"])
+    acme = not proxy_only and renewal.acme_domains(cfg)
+    node = not proxy_only and cfg["REMNA_NODE_ENABLED"] == "true"
+    if acme and not shutil.which("certbot"):
+        needed.append("apt-get")
+    if node:
+        needed.append("nft")
+    if acme or node:
+        needed.append("systemctl")
     missing = [exe for exe in needed if not shutil.which(exe)]
     if cfg["DEPLOY_MODE"] == "host" and not importlib.util.find_spec("yaml"):
         missing.append("python3-yaml")
     errors = ["Нет зависимостей: " + ", ".join(missing)] if missing else []
     if sys.platform != "linux":
         return errors + ["Проверка адресов и владельцев портов требует Linux"]
+    if acme and os.geteuid() != 0:
+        errors.append("Для установки Certbot и включения автопродления нужен root")
+    if acme and not Path("/run/systemd/system").is_dir():
+        errors.append("Для автопродления нужен работающий systemd")
     if not {"ss", "ip", "docker"}.intersection(missing):
         errors += address_errors(cfg, rows, addresses(), proxy_only)
         errors += port_errors(cfg, rows, items, proxy_only=proxy_only)

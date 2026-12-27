@@ -301,6 +301,7 @@ class Operations(unittest.TestCase):
                     stack.enter_context(patch(func))
                 stack.enter_context(patch("host.architecture", return_value="arm64"))
                 stack.enter_context(patch("preflight.inspect", return_value=[]))
+                stack.enter_context(patch("renewal.SYSTEM", root / "systemd"))
                 stack.enter_context(patch("deploy.containers", return_value={"cpa": {}, "management": {}}))
                 compose = stack.enter_context(patch("deploy.compose"))
                 start = stack.enter_context(patch("deploy.start"))

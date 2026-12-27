@@ -18,6 +18,7 @@ import host
 import wizard
 import preflight
 import remnanode
+import renewal
 from host import DATA, ENV, ETC, compose
 from settings import (ROOT, STATE, OPTIONS, domains, caddy, claude_settings, initial_cpa, load, omc_config,
                       parse_env, parse_outbounds, private, prometheus, require, urls, xray)
@@ -68,13 +69,23 @@ def preview(cfg, rows, migration=False):
     if migration or previous and before != cfg["DEPLOY_MODE"]:
         print("Смена режима", before, "→", cfg["DEPLOY_MODE"], "требует явной миграции и копии.")
         print("Меняются сетевой режим, привязки CPA и панели. Публичный Caddy заменяется Nginx.")
+    names = renewal.acme_domains(cfg)
+    if names:
+        print(f"Автопродление через Certbot и {renewal.TIMER} для", ", ".join(names))
+        print("Если Certbot отсутствует, deploy установит его через APT.")
     try:
         items = containers() if previous and sys.platform == "linux" else {}
         if remnanode.enabled(cfg) and sys.platform == "linux":
             items.update(remnanode.containers())
             remnanode.owned()
-        for error in preflight.inspect(cfg, rows, items):
+        errors = preflight.inspect(cfg, rows, items)
+        for error in errors:
             print("Внимание:", error)
+        if names and not errors:
+            try:
+                renewal.inspect(renewal.units(), missing_ok=True)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                print("Внимание:", exc)
     except (OSError, subprocess.SubprocessError):
         print("Проверьте доступ к локальному Docker Engine и iproute2.")
     if cfg["REMNA_NODE_ENABLED"] == "true":
@@ -254,6 +265,8 @@ def verify(cfg, rows, command="verify", *, proxy_only=False):
         require(path.is_file() and path.read_text() == value, f"Изменён {path.name}. Выполните deploy")
     if not proxy_only and "nginx" in items:
         tls.verify(cfg)
+        if command == "verify" and renewal.acme_domains(cfg):
+            renewal.verify()
     if command == "verify" and not proxy_only and remnanode.enabled(cfg):
         remnanode.verify(cfg)
     if not proxy_only and "node-exporter" in items:
@@ -366,9 +379,12 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
     manage_node = not proxy_only and (remnanode.enabled(cfg) or applied.get("REMNA_NODE_ENABLED") == "true")
     if manage_node:
         inventory.update(remnanode.containers())
+    timer = None
     if mode == "host":
         errors = preflight.inspect(cfg, rows, inventory, proxy_only)
         require(not errors, "\n".join(errors))
+        if not proxy_only:
+            timer = renewal.Change(bool(renewal.acme_domains(cfg)))
     if not proxy_only:
         prepare(cfg, rows)
     node = remnanode.Change(cfg) if manage_node else None
@@ -411,8 +427,10 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
         if mode == "host":
             errors = preflight.inspect(cfg, rows, inventory, proxy_only)
             require(not errors, "\n".join(errors))
+        if timer and timer.enabled:
+            renewal.ensure_certbot()
         certs = None
-        if migrate and "nginx" in roles and all((STATE / "certificates" / name).is_dir() for name in domains(cfg)):
+        if migrate and "nginx" in roles and not renewal.acme_domains(cfg):
             # Validate supplied keys before interrupting an existing Caddy.
             certs = tls.stage(cfg, env["CVPS_NGINX"], False)
         if migrate:
@@ -459,8 +477,15 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
             path = ROOT / "config.env"
             changes[path] = private(path)
             host.atomic(path, migration_settings(changes[path]))
+        if timer:
+            timer.apply()
         host.atomic(APPLIED, json.dumps(cfg))
     except (Exception, KeyboardInterrupt):
+        if timer:
+            try:
+                timer.rollback()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                print("Не удалось вернуть состояние таймера. Проверьте", renewal.TIMER, file=sys.stderr)
         if node and node.changed:
             try:
                 node.rollback()
@@ -576,6 +601,8 @@ def main():
                     return
                 commands = {"status": ["ps", "-a"], "down": ["down"]}
                 compose("--profile", "*", *commands[cmd])
+                if cmd == "down" and host.current_env().get("CVPS_MODE") == "host":
+                    renewal.Change(False).apply()
                 if cmd == "status" and remnanode.installed():
                     remnanode.status()
                 return
