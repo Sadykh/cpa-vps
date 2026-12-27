@@ -467,6 +467,8 @@ class SettingsTests(unittest.TestCase):
 
     def test_pins(self):
         pins = json.loads((s.ROOT / "releases.json").read_text())
+        reference = pins.pop("node_reference")
+        self.assertEqual(host.digest(s.ROOT / "examples/remnawave/LICENSE.eGames"), reference["license_sha256"])
         for reference in pins.pop("images").values():
             self.assertRegex(reference, r"@sha256:[a-f0-9]{64}$")
         self.assertRegex(pins.pop("host_source")["sha256"], "^[a-f0-9]{64}$")
