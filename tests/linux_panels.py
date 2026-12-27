@@ -1,4 +1,5 @@
 """Offline smoke test inside the host CPA image, in a disposable network namespace."""
+import http.client
 import os
 import secrets
 import subprocess
@@ -38,6 +39,23 @@ def smoke():
                  "--config", "/src/management.Caddyfile", UI_BIND="127.0.0.1"):
             checks.wait("Management Center", lambda: checks.panel_ready("management", admin), 10)
             assert checks.private_ports({8317, 18317})
+            connection = http.client.HTTPConnection("127.0.0.1", 18317, timeout=4)
+            try:
+                connection.request("GET", checks.MANAGEMENT, headers={
+                    "Authorization": "Bearer " + admin, "Forwarded": "for=192.0.2.3",
+                    "X-Real-IP": "192.0.2.3", "X-Forwarded-For": "192.0.2.3"})
+                assert connection.getresponse().status == 200
+            finally:
+                connection.close()
+            # CPA applies access changes asynchronously. Wait for the new key to work.
+            fresh = secrets.token_hex(32)
+            _, _, etag = checks.request(18317, checks.MANAGEMENT, admin)
+            status, _, _ = checks.request(18317, checks.MANAGEMENT, admin,
+                                          {"access": {"api-keys": [fresh]}}, etag)
+            assert status == 200
+            checks.wait("key rotation", lambda: checks.request(8317, "/v1/models", fresh)[0] == 200)
+            assert checks.client_key(admin) == fresh
+            assert checks.request(8317, "/v1/models", token)[0] == 401
             for provider, port in (("claude", 54545), ("codex", 1455)):
                 route = f"/v8/management/oauth/auth-url?provider={provider}&is_webui=true"
                 status, _, _ = checks.request(18317, route, admin)
