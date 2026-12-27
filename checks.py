@@ -2,6 +2,7 @@
 import http.client
 import ipaddress
 import json
+import os
 import socket
 import ssl
 import sys
@@ -86,7 +87,7 @@ def cpa_config(management):
     status, data, _ = request(CPA_PORT, MANAGEMENT, management)
     require(status == 200, "Проверьте служебный ключ CPA")
     parsed = json.loads(data)
-    require(parsed.get("server", {}).get("host") == "0.0.0.0"
+    require(parsed.get("server", {}).get("host") == os.environ.get("CVPS_BIND", "0.0.0.0")
             and parsed["server"].get("port") == CPA_PORT
             and not parsed.get("management", {}).get("allow-remote"),
             "Проверьте адрес CPA внутри контейнера, порт 8317 и allow-remote: false")

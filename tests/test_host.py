@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import subprocess
@@ -89,3 +90,58 @@ class Options(unittest.TestCase):
         with patch("preflight.role_pids", return_value={1: "cpa"}), \
                 patch("preflight.listeners", return_value=[("tcp", "::", 8317, {1}), ("tcp", "*", 18317, {2})]):
             self.assertEqual(len(preflight.port_errors(config(), [], {}, verify=True)), 2)
+
+
+class HostNetwork(unittest.TestCase):
+    def test_compose_host(self):
+        for role in ("omc", "management"):
+            for extra in ("", ",xray"):
+                data = subprocess.check_output(["docker", "compose", "-p", "cvps-preview", "-f", "compose.host.yaml",
+                                                "--env-file", os.devnull, "config", "--format", "json"],
+                                               cwd=s.ROOT, env=dict(os.environ, COMPOSE_PROFILES=role+extra))
+                services = json.loads(data)["services"]
+                self.assertEqual(set(services), {"cpa", role} | ({"xray"} if extra else set()))
+                for service in services.values():
+                    self.assertEqual(service["network_mode"], "host")
+                    self.assertEqual(service["cap_drop"], ["ALL"])
+                    self.assertNotIn("ports", service)
+                    self.assertNotIn("privileged", service)
+                if role == "management":
+                    self.assertEqual(services[role]["environment"]["UI_BIND"], "127.0.0.1")
+        self.assertIn("127.0.0.1:18317", s.omc_config(config()))
+        self.assertNotEqual(host.image_tag("cpa", "arm64", "host"), host.image_tag("cpa", "arm64"))
+
+    def test_migration_guard(self):
+        with patch("host.current_env", return_value={"COMPOSE_PROFILES": "omc"}), patch("deploy.prepare") as prepare:
+            with self.assertRaisesRegex(ValueError, "миграции"):
+                deploy.deploy(config(), [])
+            prepare.assert_not_called()
+        raw = DEFAULT.replace("DEPLOY_MODE=host", "DEPLOY_MODE=legacy") + "# preserved\n"
+        self.assertEqual(deploy.migration_settings(raw).count("DEPLOY_MODE="), 1)
+        self.assertTrue(deploy.migration_settings(raw).endswith("# preserved\n"))
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "Install python3-yaml for host migration tests")
+    def test_yaml_migration(self):
+        import cpa_config
+        raw = s.initial_cpa("server", "mgmt", "key", "proxy") + "# custom\n"
+        local = cpa_config.loopback(raw)
+        self.assertEqual(local, raw.replace("0.0.0.0", "127.0.0.1"))
+        self.assertEqual(local, cpa_config.loopback(local))
+        for bad in [raw + "server: {}\n", raw.replace("  port:", "  host: foo\n  port:"),
+                    raw.replace("false", "true"), raw.replace("  host:", "  bind:"),
+                    raw + "broken: [\n", raw.replace('host: "', 'host: &addr "'), raw+"---\n{}"]:
+            with self.assertRaisesRegex(ValueError, "config.yaml"):
+                cpa_config.loopback(bad)
+
+    def test_host_owner(self):
+        item = {"State": {"Running": True, "Restarting": False, "Health": {"Status": "healthy"}},
+                "HostConfig": {"NetworkMode": "host"}}
+        items = {"cpa": item, "omc": item}
+        ports = [("tcp", "127.0.0.1", 8317, {111}), ("tcp", "127.0.0.1", 18317, {112})]
+        with patch("preflight.role_pids", return_value={111: "cpa", 112: "omc"}), \
+                patch("preflight.listeners", return_value=ports):
+            deploy.check_network(items, items, config())
+            for wrong in [("tcp", "::", 54545, {111}), ("tcp", "0.0.0.0", 8317, {111}),
+                          ("tcp", "127.0.0.1", 18317, {111}), ("tcp", "127.0.0.1", 8317, set())]:
+                with patch("preflight.listeners", return_value=ports + [wrong]), self.assertRaises(ValueError):
+                    deploy.check_network(items, items, config())

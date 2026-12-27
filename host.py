@@ -79,18 +79,21 @@ def run(*args, capture=False, **kwargs):
                           stdout=subprocess.PIPE if capture else None, **kwargs).stdout
 
 
-def compose(*args, **kwargs):
+def compose(*args, env_file=ENV, **kwargs):
     # Shell variables have higher precedence than .env. Keep project selection deterministic.
     env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "CVPS_"))}
-    return run("docker", "compose", "-f", "compose.yaml", "--env-file", ENV, "-p", PROJECT,
+    values = current_env(env_file)
+    filename = "compose.host.yaml" if values.get("CVPS_MODE") == "host" else "compose.yaml"
+    return run("docker", "compose", "-f", filename, "--env-file", env_file, "-p", PROJECT,
                *args, env=env, cwd=ROOT, **kwargs)
 
 
-def current_env():
-    require(not ENV.is_symlink(), f"Проверьте {ENV}")
-    if not ENV.exists():
+def current_env(path=None):
+    path = path or ENV
+    require(not path.is_symlink(), f"Проверьте {ENV}")
+    if not path.exists():
         return {}
-    text = ENV.read_text()
+    text = path.read_text()
     require(text.startswith(HEADER), "Уже существует посторонний .env. Сохраните его отдельно")
     return dict(line.split("=", 1) for line in text.splitlines()[1:] if line)
 
@@ -153,28 +156,50 @@ def install(role, arch):
         atomic(target, binary, mode)
 
 
-def image_tag(role, arch):
+def install_source():
+    spec = json.loads((ROOT / "releases.json").read_text())["host_source"]
+    directory(ROOT / "build")
+    directory(ROOT / "build/cpa")
+    path = ROOT / "build/cpa/source.tar.gz"
+    if path.is_file() and not path.is_symlink() and digest(path) == spec["sha256"]:
+        return
+    archive = ROOT / "downloads/CLIProxyAPI-8.1.27.tar.gz"
+    with tempfile.TemporaryDirectory() as work:
+        if not archive.exists():
+            archive = Path(work) / archive.name
+            run("curl", "-qfsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
+                "--max-time", "300", "--output", archive, spec["url"])
+        require(digest(archive) == spec["sha256"], "Неверная SHA-256 исходного архива CPA")
+        atomic(path, archive.read_bytes())
+
+
+def image_tag(role, arch, mode="legacy"):
     pins = json.loads((ROOT / "releases.json").read_text())
-    binary = pins["caddy" if role == "management" else role][arch]["binary_sha256"]
+    source = role == "cpa" and mode == "host"
+    binary = (pins["host_source"]["sha256"] + arch if source else
+              pins["caddy" if role == "management" else role][arch]["binary_sha256"])
     sha = hashlib.sha256(binary.encode())
     if role == "management":
         sha.update(pins[role]["sha256"].encode())
         sha.update((ROOT / "management.Caddyfile").read_bytes())
-    for name in ("Dockerfile", "checks.py"):
+    for name in ("Dockerfile.cpa" if source else "Dockerfile", "checks.py"):
         sha.update((ROOT / name).read_bytes())
     return sha.hexdigest()[:16]
 
 
-def build(roles, env, arch):
+def build(roles, env, arch, env_file=ENV):
     missing = []
     for role in roles:
         image = f"{PROJECT}-{role}:" + env["CVPS_" + role.upper()]
         if subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL).returncode:
-            install(role, arch)
+            if role == "cpa" and env.get("CVPS_MODE") == "host":
+                install_source()
+            else:
+                install(role, arch)
             missing.append(role)
     if missing:
-        compose("build", "--quiet", *missing)
+        compose("build", "--quiet", *missing, env_file=env_file)
 
 
 def validate(role, env, path):

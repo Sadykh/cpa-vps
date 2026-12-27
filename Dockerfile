@@ -1,4 +1,4 @@
-FROM python:3.14.7-slim AS runtime
+FROM python:3.14.7-slim@sha256:51dafde81dbdb6ebde285137a295cf18a47ca95234fe388a343719cb97305b3d AS runtime
 ARG ROLE
 COPY --chmod=0444 checks.py /opt/checks.py
 COPY --chmod=0555 build/${ROLE}/app /opt/app

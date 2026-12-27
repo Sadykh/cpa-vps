@@ -99,7 +99,6 @@ def port_errors(cfg, rows, items, *, verify=False, proxy_only=False):
             continue
         if verify and (proto != "tcp" or (role not in ("nginx", "remnanode") and addr != "127.0.0.1")):
             errors.append(f"{role} — недопустимый слушатель {proto} {addr}:{port}")
-        missing.discard(port)
     if verify:
         errors.extend(f"{want[p]} не слушает TCP {p}" for p in sorted(missing))
     return errors

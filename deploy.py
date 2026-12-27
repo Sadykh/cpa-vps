@@ -7,6 +7,9 @@ import secrets
 import subprocess
 import sys
 import uuid
+from pathlib import Path
+
+import cpa_config
 
 import host
 import wizard
@@ -108,7 +111,7 @@ def services(cfg, rows):
     roles = ["cpa", cfg["PANEL"]]
     if rows:
         roles.append("xray")
-    if caddy(cfg):
+    if cfg["DEPLOY_MODE"] == "legacy" and caddy(cfg):
         roles.append("caddy")
     return roles
 
@@ -126,7 +129,8 @@ def prepare(cfg, rows):
     if not path.exists():
         require(not APPLIED.exists(), "Восстановите отсутствующий config.yaml из копии")
         seed = initial_cpa(uuid.uuid4(), management, secrets.token_hex(32),
-                           urls(rows).get(cfg["CPA_PROXY"], ""))
+                           urls(rows).get(cfg["CPA_PROXY"], ""),
+                           "127.0.0.1" if cfg["DEPLOY_MODE"] == "host" else "0.0.0.0")
         host.atomic(path, seed, service=True)
     if cfg["PANEL"] == "omc":
         host.key("omc.key")
@@ -141,7 +145,7 @@ def rendered(cfg, rows):
         files[ETC / "omc.env"] = panel
     if rows:
         files[ETC / "xray.json"] = json.dumps(xray(rows), indent=2, allow_nan=False) + "\n"
-    if caddy(cfg):
+    if cfg["DEPLOY_MODE"] == "legacy" and caddy(cfg):
         files[ETC / "Caddyfile"] = caddy(cfg)
     return files
 
@@ -153,8 +157,10 @@ def environment(cfg, rows, files, arch):
               "CVPS_USER": host.USER, "CVPS_TIMEZONE": cfg["TIMEZONE"]}
     if cfg["PANEL"] == "omc":
         values["CVPS_PANEL_PROXY"] = urls(rows).get(cfg["PANEL_PROXY"], "")
+    if cfg["DEPLOY_MODE"] == "host":
+        values["CVPS_MODE"] = "host"
     for role in roles:
-        values["CVPS_" + role.upper()] = host.image_tag(role, arch)
+        values["CVPS_" + role.upper()] = host.image_tag(role, arch, cfg["DEPLOY_MODE"])
     # Compose doesn't track edits of a bind-mounted file. Change only the affected container.
     for path, content in files.items():
         name = {"xray.json": "XRAY", "Caddyfile": "CADDY"}.get(path.name, "PANEL")
@@ -170,7 +176,7 @@ def containers():
     return {item["Config"]["Labels"]["com.docker.compose.service"]: item for item in result}
 
 
-def check_network(items, roles):
+def check_network(items, roles, cfg=None, rows=()):
     require(set(items) == set(roles), "Неверный набор контейнеров. Выполните deploy")
     for role, item in items.items():
         require(item["State"]["Running"] and not item["State"]["Restarting"]
@@ -178,6 +184,10 @@ def check_network(items, roles):
                 f"Контейнер {role} не готов. Проверьте ./deploy.sh status и ./deploy.sh logs")
         config = item["HostConfig"]
         mode = config["NetworkMode"]
+        if cfg and cfg["DEPLOY_MODE"] == "host":
+            require(mode == "host" and not config.get("PortBindings") and not config.get("Privileged"),
+                    f"Проверьте сеть и права {role}")
+            continue
         expected = {}
         if role == "cpa":
             expected = {f"{port}/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]
@@ -192,9 +202,14 @@ def check_network(items, roles):
                 f"Неожиданная публикация портов у {role}")
 
 
+    if cfg and cfg["DEPLOY_MODE"] == "host":
+        errors = preflight.port_errors(cfg, rows, items, verify=True)
+        require(not errors, "\n".join(errors))
+
+
 def verify(cfg, rows, command="verify"):
     items = containers()
-    check_network(items, services(cfg, rows))
+    check_network(items, services(cfg, rows), cfg, rows)
     require("TZ=" + cfg["TIMEZONE"] in items["cpa"]["Config"]["Env"],
             "Часовой пояс CLIProxyAPI не совпадает с планом. Выполните deploy")
     if cfg["PANEL"] == "omc":
@@ -237,6 +252,8 @@ def remove_legacy_panel(items):
 def start(roles, proxy_only=False):
     # A deselected Compose profile does not automatically remove its old containers.
     obsolete = set(containers()) - set(roles)
+    if proxy_only:
+        obsolete &= {"xray"}
     if obsolete:
         compose("--profile", "*", "rm", "-sf", *sorted(obsolete))
     args = ["up", "-d", "--wait", "--wait-timeout", "90", "--no-build", "--pull", "never"]
@@ -251,7 +268,7 @@ def restore(changes):
         if content is None:
             path.unlink(missing_ok=True)
         else:
-            host.atomic(path, content, service=path.parent == ETC)
+            host.atomic(path, content, service=path.parent in (ETC, DATA / "cpa"))
 
 
 def write_claude_settings(cfg, changes=None):
@@ -276,11 +293,29 @@ def show_claude_path(cfg):
         print("Для подключения с компьютера откройте SSH-туннель на порт 8317.")
 
 
-def deploy(cfg, rows, proxy_only=False):
+def deploy(cfg, rows, proxy_only=False, *, migrate=False):
     previous = host.current_env()
-    require(cfg["DEPLOY_MODE"] == "legacy", "Режим host пока доступен только для plan")
+    mode = cfg["DEPLOY_MODE"]
+    applied = json.loads(APPLIED.read_text()) if APPLIED.exists() else {}
+    was = (previous.get("CVPS_MODE", "legacy") if previous else
+           applied.get("DEPLOY_MODE", "legacy") if applied else mode)
+    require((was == "legacy" and mode == "host") if migrate else mode == was,
+            "Смена режима требует явной миграции legacy → host. См. README.md")
+    require(cfg["REMNA_NODE_ENABLED"] != "true", "Нода требует проверки A2 на стенде. Установка отключена")
+    old = containers() if previous else {}
+    if migrate:
+        require(previous and old and "cpamp" not in old, "Нужна работающая установка legacy. Сначала обновите её")
+    if mode == "host":
+        require(not domains(cfg), "Пока разрешён только SSH")
+        errors = preflight.inspect(cfg, rows, old, proxy_only)
+        require(not errors, "\n".join(errors))
     if not proxy_only:
         prepare(cfg, rows)
+    path_cpa = DATA / "cpa/config.yaml"
+    if mode == "host":
+        original = path_cpa.read_bytes().decode()
+        local = cpa_config.loopback(original)
+        require(local == original or migrate or not old, "Для изменения адреса CPA нужна миграция")
     files = rendered(cfg, rows)
     roles = services(cfg, rows)
     arch = host.architecture()
@@ -290,19 +325,21 @@ def deploy(cfg, rows, proxy_only=False):
         require({k: v for k, v in previous.items() if k not in ignored}
                 == {k: v for k, v in env.items() if k not in ignored},
                 "Изменились параметры других контейнеров. Выполните deploy")
+        require({"cpa", cfg["PANEL"]} <= old.keys(), "Сначала запустите deploy")
+
+    # Prepare the candidate without changing the project's active Compose selection.
+    candidate_env = STATE / "candidate.env"
     changes = {}
     started = False
-    old = {}
+    stopped = False
     try:
-        changes[ENV] = ENV.read_text() if ENV.exists() else None
-        host.atomic(ENV, host.render_env(env))
-        compose("config", "--quiet")
-        host.build([role for role in roles if not proxy_only or role == "xray"], env, arch)
+        host.atomic(candidate_env, host.render_env(env))
+        compose("config", "--quiet", env_file=candidate_env)
+        host.build([role for role in roles if not proxy_only or role == "xray"], env, arch, candidate_env)
         for path, value in files.items():
-            previous_file = path.read_text() if path.exists() else None
+            require(not path.is_symlink(), f"Проверьте {path.name}")
             if proxy_only and path.name != "xray.json":
-                require(previous_file == value, f"Изменён {path.name}. Выполните deploy")
-                continue
+                require(path.is_file() and path.read_text() == value, f"Изменён {path.name}. Выполните deploy")
             if path.name in ("xray.json", "Caddyfile"):
                 candidate = ETC / (path.name + ".new")
                 try:
@@ -310,53 +347,85 @@ def deploy(cfg, rows, proxy_only=False):
                     host.validate("xray" if path.name == "xray.json" else "caddy", env, candidate)
                 finally:
                     candidate.unlink(missing_ok=True)
-            if previous_file == value:
-                continue
-            changes[path] = previous_file
-            host.atomic(path, value, service=True)
-        old = containers()
-        if proxy_only:
-            require({"cpa", cfg["PANEL"]} <= old.keys(), "Сначала запустите deploy")
+        if mode == "host":
+            errors = preflight.inspect(cfg, rows, old, proxy_only)
+            require(not errors, "\n".join(errors))
+        if migrate:
+            stopped = True
+            compose("--profile", "*", "down")
+            require(path_cpa.read_bytes().decode() == original, "Конфиг CPA изменился во время миграции")
+        if mode == "host" and local != original:
+            changes[path_cpa] = original
+            host.atomic(path_cpa, local, service=True)
+        changes[ENV] = ENV.read_text() if ENV.exists() else None
+        host.atomic(ENV, host.render_env(env))
+        for path, value in files.items():
+            previous_file = path.read_text() if path.exists() else None
+            if previous_file != value:
+                changes[path] = previous_file
+                host.atomic(path, value, service=True)
         started = True
-        if "caddy" in old and previous.get("CVPS_CADDY_CONFIG") != env.get("CVPS_CADDY_CONFIG"):
-            compose("--profile", "*", "rm", "-sf", "caddy")
-        remove_legacy_panel(old)
+        if not proxy_only and not migrate:
+            if "caddy" in old and previous.get("CVPS_CADDY_CONFIG") != env.get("CVPS_CADDY_CONFIG"):
+                compose("--profile", "*", "rm", "-sf", "caddy")
+            remove_legacy_panel(old)
         start(roles, proxy_only)
         verify(cfg, rows, "apply")
         if not proxy_only:
             write_claude_settings(cfg, changes)
+        if migrate:
+            path = ROOT / "config.env"
+            changes[path] = private(path)
+            host.atomic(path, migration_settings(changes[path]))
         host.atomic(APPLIED, json.dumps(cfg))
     except (Exception, KeyboardInterrupt):
-        try:
-            if started and not old:
-                compose("--profile", "*", "down")
-        finally:
-            restore(changes)
-        if started and "cpamp" in old:
-            print("Автовозврат к CPAMP недоступен. Данные сохранены. Исправьте ошибку и повторите deploy.",
-                  file=sys.stderr)
-        elif started and previous and old:
+        if started and (migrate or not old):
+            # Never put a wildcard bind back while the host-network CPA is running.
+            compose("--profile", "*", "down")
+        restore(changes)
+        if (started or stopped) and "cpamp" in old:
+            print("Автовозврат к CPAMP недоступен. Данные сохранены.", file=sys.stderr)
+        elif (started or stopped) and previous and old:
             print("Восстанавливаю предыдущий набор контейнеров", file=sys.stderr)
             start(list(old), proxy_only)
         raise
+    finally:
+        candidate_env.unlink(missing_ok=True)
     if not rows:
         (ETC / "xray.json").unlink(missing_ok=True)
-    if not caddy(cfg):
+    if "caddy" not in roles and not proxy_only:
         (ETC / "Caddyfile").unlink(missing_ok=True)
     print("Ключ входа в панель:", ETC / "management.key")
     if not proxy_only:
         show_claude_path(cfg)
 
 
+def migration_settings(raw):
+    lines = [line for line in raw.splitlines(keepends=True) if not line.startswith("DEPLOY_MODE=")]
+    return "DEPLOY_MODE=host\n" + "".join(lines)
+
+
+def check_backup(path):
+    require(path and path.is_file() and path.stat().st_size > 0, "Укажите проверенный архив age через --backup")
+    with path.open("rb") as f:
+        require(f.readline(64).strip() == b"age-encryption.org/v1", "Ожидается архив age из BACKUP.md")
+    checksum = path.parent / "SHA256SUMS"
+    require(checksum.exists() and f"{host.digest(path)}  {path.name}" in checksum.read_text().splitlines(),
+            "Не совпала контрольная сумма копии. См. BACKUP.md")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="./deploy.sh", description="CLIProxyAPI в Docker Compose")
     parser.add_argument("command", choices=["init", "plan", "deploy", "settings", "proxy", "verify", "exits",
-                                            "status", "logs", "down"])
+                                            "status", "logs", "down", "migrate"])
+    parser.add_argument("--backup", type=Path, help="архив age для migrate")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--interactive", action="store_true", help="повторно выбрать панель и домены")
     mode.add_argument("--non-interactive", action="store_true", help="пропустить вопросы при установке")
     args = parser.parse_args()
     cmd = args.command
+    if args.backup and cmd != "migrate":
+        parser.error("--backup доступен только для migrate")
     if cmd not in ("init", "deploy") and (args.interactive or args.non_interactive):
         parser.error("Режим ввода доступен только для init и deploy")
     try:
@@ -382,6 +451,12 @@ def main():
                     return
                 require((ROOT / "config.env").exists(), "Создайте config.env командой ./deploy.sh init")
             cfg, rows = load()
+            if cmd == "migrate":
+                check_backup(args.backup)
+                cfg = parse_env(migration_settings(private(ROOT / "config.env")), rows)
+                plan(cfg, rows)
+                deploy(cfg, rows, migrate=True)
+                return
             plan(cfg, rows)
             sys.stdout.flush()
             if cmd == "deploy":

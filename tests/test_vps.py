@@ -330,7 +330,7 @@ class SettingsTests(unittest.TestCase):
 
     def test_init_and_plan_no_leaks(self):
         with tempfile.TemporaryDirectory() as work:
-            for name in ("config.env.example", "deploy.sh", "deploy.py", "settings.py", "host.py", "wizard.py", "preflight.py"):
+            for name in ("config.env.example", "deploy.sh", "deploy.py", "settings.py", "host.py", "wizard.py", "preflight.py", "cpa_config.py"):
                 shutil.copy2(s.ROOT / name, work)
             def run(command):
                 return subprocess.run(["./deploy.sh", command], cwd=work, text=True,
@@ -467,6 +467,9 @@ class SettingsTests(unittest.TestCase):
 
     def test_pins(self):
         pins = json.loads((s.ROOT / "releases.json").read_text())
+        for reference in pins.pop("images").values():
+            self.assertRegex(reference, r"@sha256:[a-f0-9]{64}$")
+        self.assertRegex(pins.pop("host_source")["sha256"], "^[a-f0-9]{64}$")
         self.assertEqual(set(pins), {"management", "omc", "cpa", "xray", "caddy"})
         center = pins.pop("management")
         self.assertRegex(center["url"], r"^https://github\.com/router-for-me/Cli-Proxy-API-Management-Center/releases/download/v[\d.]+/management\.html$")

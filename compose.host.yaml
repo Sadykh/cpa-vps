@@ -1,0 +1,103 @@
+# Run ./deploy.sh deploy to prepare verified build inputs and select profiles.
+x-common: &common
+  network_mode: host
+  restart: unless-stopped
+  pull_policy: never
+  user: "${CVPS_USER:-10001:10001}"
+  read_only: true
+  tmpfs:
+    - /tmp:mode=1777,nosuid,nodev,size=64m
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+x-health: &health
+  interval: 30s
+  start_period: 12s
+  start_interval: 2s
+  timeout: 5s
+  retries: 3
+
+services:
+  cpa:
+    <<: *common
+    image: "${COMPOSE_PROJECT_NAME}-cpa:${CVPS_CPA:-local}"
+    build:
+      context: .
+      dockerfile: Dockerfile.cpa
+    working_dir: /var/lib/claude-vps/cpa
+    environment:
+      HOME: /var/lib/claude-vps/cpa
+      CVPS_BIND: 127.0.0.1
+      TZ: "${CVPS_TIMEZONE:-UTC}"
+    command: ["--config", "/var/lib/claude-vps/cpa/config.yaml"]
+    volumes:
+      - ./state/data/cpa:/var/lib/claude-vps/cpa
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python3", "/opt/checks.py", "cpa"]
+
+  xray:
+    <<: *common
+    profiles: [xray]
+    image: "${COMPOSE_PROJECT_NAME}-xray:${CVPS_XRAY:-local}"
+    build:
+      context: .
+      args: {ROLE: xray}
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python3", "/opt/checks.py", "xray"]
+    labels:
+      cvps.config: "${CVPS_XRAY_CONFIG:-}"
+    volumes:
+      - ./state/etc/xray.json:/etc/claude-vps/xray.json:ro
+    command: ["run", "-config", "/etc/claude-vps/xray.json"]
+
+  management:
+    <<: *common
+    profiles: [management]
+    depends_on:
+      cpa: {condition: service_healthy}
+    image: "${COMPOSE_PROJECT_NAME}-management:${CVPS_MANAGEMENT:-local}"
+    build:
+      context: .
+      target: management
+      args: {ROLE: caddy}
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python3", "/opt/checks.py", "management"]
+    environment:
+      HOME: /tmp
+      UI_BIND: 127.0.0.1
+
+  omc:
+    <<: *common
+    profiles: [omc]
+    depends_on:
+      cpa: {condition: service_healthy}
+    image: "${COMPOSE_PROJECT_NAME}-omc:${CVPS_OMC:-local}"
+    build:
+      context: .
+      args: {ROLE: omc}
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python3", "/opt/checks.py", "omc"]
+    working_dir: /var/lib/claude-vps/omc
+    environment:
+      HTTP_PROXY: "${CVPS_PANEL_PROXY:-}"
+      HTTPS_PROXY: "${CVPS_PANEL_PROXY:-}"
+      NO_PROXY: "localhost,127.0.0.1,::1"
+      http_proxy: "${CVPS_PANEL_PROXY:-}"
+      https_proxy: "${CVPS_PANEL_PROXY:-}"
+      no_proxy: "localhost,127.0.0.1,::1"
+      HOME: /var/lib/claude-vps/omc
+      OMCPA_ENV_FILE: /etc/claude-vps/omc.env
+    labels:
+      cvps.config: "${CVPS_PANEL_CONFIG:-}"
+    volumes:
+      - ./state/data/omc:/var/lib/claude-vps/omc
+      - ./state/etc/omc.env:/etc/claude-vps/omc.env:ro

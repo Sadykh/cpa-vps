@@ -6,3 +6,4 @@
 !build/*/app
 !build/management/management.html
 !management.Caddyfile
+!build/cpa/source.tar.gz

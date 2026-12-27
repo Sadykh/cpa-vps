@@ -256,11 +256,11 @@ def xray(rows):
     return config
 
 
-def initial_cpa(server_id, management, client, proxy):
+def initial_cpa(server_id, management, client, proxy, bind="0.0.0.0"):
     return f"""config-version: 8
 server:
   server-id: "{server_id}"
-  host: "0.0.0.0"
+  host: "{bind}"
   port: 8317
 management:
   allow-remote: false
@@ -287,7 +287,8 @@ observability:
 
 def omc_config(cfg):
     origin = "https://" + cfg["PANEL_DOMAIN"] if cfg["PANEL_DOMAIN"] else ""
-    return (f"OMCPA_LISTEN_ADDR=0.0.0.0:18317\nOMCPA_CPA_BASE_URL=http://127.0.0.1:8317\n"
+    bind = "127.0.0.1" if cfg["DEPLOY_MODE"] == "host" else "0.0.0.0"
+    return (f"OMCPA_LISTEN_ADDR={bind}:18317\nOMCPA_CPA_BASE_URL=http://127.0.0.1:8317\n"
             f"OMCPA_DATA_DIR={DATA}/omc\n"
             + (f"OMCPA_PUBLIC_URL={origin}\n" if origin else ""))
 
