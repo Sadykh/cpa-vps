@@ -350,3 +350,17 @@ def caddy(cfg):
 }}
 """
     return result
+
+
+def prometheus(cfg):
+    if cfg["METRICS_ENABLED"] != "true":
+        return ""
+    return f"""scrape_configs:
+  - job_name: cpa-vps-node
+    scheme: https
+    metrics_path: /metrics
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    static_configs:
+      - targets: ["{cfg['METRICS_DOMAIN']}:443"]
+"""

@@ -201,3 +201,29 @@ class FixedSource(unittest.TestCase):
             log.assert_not_called()
             deploy.warn_ports(ROWS[1:])
             self.assertIn("10801", log.call_args.args[0])
+
+
+class Monitoring(unittest.TestCase):
+    def test_components_and_snippet(self):
+        cfg = config(**METRICS)
+        self.assertIn('"m.test:443"', s.prometheus(cfg))
+        self.assertIn("scheme: https", s.prometheus(cfg))
+        self.assertEqual(s.prometheus(config()), "")
+        self.assertNotIn("node-exporter", deploy.services(config(), []))
+        self.assertEqual(deploy.services(cfg, []), ["cpa", "omc", "nginx", "node-exporter"])
+        env = deploy.environment(cfg, [], {}, "amd64")
+        result = subprocess.check_output(["docker", "compose", "-f", "compose.host.yaml", "--env-file", os.devnull,
+                                          "config", "--format", "json"], cwd=s.ROOT, env=os.environ | env)
+        services = json.loads(result)["services"]
+        exporter = services["node-exporter"]
+        self.assertEqual(exporter["image"], env["CVPS_NODE_EXPORTER"])
+        self.assertEqual(exporter["pid"], "host")
+        self.assertEqual(exporter["network_mode"], "host")
+        self.assertEqual(len(exporter["volumes"]), 1)
+        root = exporter["volumes"][0]
+        self.assertEqual((root["source"], root["target"]), ("/", "/host"))
+        self.assertTrue(root["read_only"])
+        self.assertEqual(root["bind"]["propagation"], "rslave")
+        self.assertIn("--web.listen-address=127.0.0.1:9100", exporter["command"])
+        self.assertNotIn("depends_on", services["nginx"])
+        self.assertNotIn("depends_on", exporter)

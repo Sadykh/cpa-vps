@@ -17,7 +17,7 @@ import wizard
 import preflight
 from host import DATA, ENV, ETC, compose
 from settings import (ROOT, STATE, OPTIONS, domains, caddy, claude_settings, initial_cpa, load, omc_config,
-                      parse_env, parse_outbounds, private, require, urls, xray)
+                      parse_env, parse_outbounds, private, prometheus, require, urls, xray)
 
 APPLIED = STATE / "applied.json"
 CLAUDE_SETTINGS = STATE / "claude/settings.json"
@@ -130,6 +130,8 @@ def services(cfg, rows):
         roles.append("caddy")
     if cfg["DEPLOY_MODE"] == "host" and domains(cfg):
         roles.append("nginx")
+    if cfg["METRICS_ENABLED"] == "true":
+        roles.append("node-exporter")
     return roles
 
 
@@ -178,7 +180,7 @@ def environment(cfg, rows, files, arch):
         values["CVPS_MODE"] = "host"
         values.update(CVPS_UID=str(host.UID), CVPS_GID=str(host.GID))
     for role in roles:
-        values["CVPS_" + role.upper()] = host.image_tag(role, arch, cfg["DEPLOY_MODE"])
+        values["CVPS_" + role.upper().replace("-", "_")] = host.image_tag(role, arch, cfg["DEPLOY_MODE"])
     # Compose doesn't track edits of a bind-mounted file. Change only the affected container.
     for path, content in files.items():
         name = {"xray.json": "XRAY", "Caddyfile": "CADDY"}.get(path.name, "PANEL")
@@ -239,6 +241,22 @@ def verify(cfg, rows, command="verify"):
         require(path.is_file() and path.read_text() == value, f"Изменён {path.name}. Выполните deploy")
     if "nginx" in items:
         tls.verify(cfg)
+    if "node-exporter" in items:
+        exporter = items["node-exporter"]
+        require(exporter["HostConfig"]["PidMode"] == "host"
+                and any(m["Source"] == "/" and m["Destination"] == "/host"
+                        and not m["RW"] and m["Propagation"] == "rslave" for m in exporter["Mounts"]),
+                "Node Exporter требует PID хоста и /host:ro,rslave")
+        connection = http.client.HTTPConnection("127.0.0.1", 9100, timeout=8)
+        try:
+            connection.request("GET", "/metrics")
+            response = connection.getresponse()
+            body = response.read(16 * 1024 * 1024)
+            require(response.status == 200 and all(name in body for name in (
+                b"node_cpu_seconds_total", b"node_memory_MemTotal_bytes", b"node_network_receive_bytes_total",
+                b"node_disk_read_bytes_total")), "Node Exporter не отдал метрики CPU, памяти, сети или диска")
+        finally:
+            connection.close()
     params = {"ports": {r["name"]: r["port"] for r in rows},
               "expected": {r["name"]: r["local_ip"] for r in rows if "local_ip" in r}}
     if command != "exits":
@@ -329,7 +347,6 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
     if migrate:
         require(previous and old and "cpamp" not in old, "Нужна работающая установка legacy. Сначала обновите её")
     if mode == "host":
-        require(cfg["METRICS_ENABLED"] != "true", "Мониторинг ещё не подключён")
         errors = preflight.inspect(cfg, rows, old, proxy_only)
         require(not errors, "\n".join(errors))
     if not proxy_only:
@@ -402,6 +419,13 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
         verify(cfg, rows, "apply")
         if not proxy_only:
             write_claude_settings(cfg, changes)
+            target = STATE / "prometheus.yml"
+            if target.exists() or prometheus(cfg):
+                changes[target] = private(target) if target.exists() else None
+                if prometheus(cfg):
+                    host.atomic(target, prometheus(cfg))
+                else:
+                    target.unlink()
         if migrate:
             path = ROOT / "config.env"
             changes[path] = private(path)
