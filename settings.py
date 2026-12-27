@@ -12,7 +12,13 @@ DATA = Path("/var/lib/claude-vps")
 STATE = ROOT / "state"
 DOMAIN = r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
 # CPA, panel, Caddy admin and local OAuth callback ports.
-RESERVED = {8317, 18317, 2019, 54545, 1455, 8085, 8787, 51121, 11451, 56268}
+OAUTH = {54545, 1455, 8085, 8787, 51121, 11451, 56268}
+RESERVED = OAUTH | {8317, 18317, 2019}
+OPTIONS = {
+    "DEPLOY_MODE": "legacy", "CPA_SHARED_DOMAIN": "false",
+    "REMNA_NODE_ENABLED": "false", "REMNA_NODE_DOMAIN": "", "REMNA_PANEL_IP": "",
+    "REMNA_NODE_PORT": "2222", "METRICS_ENABLED": "false", "METRICS_DOMAIN": "", "METRICS_ALLOW": "",
+}
 FIELDS = {"PANEL", "PANEL_ALLOW", "PANEL_DOMAIN", "API_DOMAIN", "CPA_PROXY", "PANEL_PROXY", "TIMEZONE"}
 
 
@@ -34,6 +40,23 @@ def unique(pairs):
     return result
 
 
+def ipv4_source(value):
+    try:
+        addr = ipaddress.IPv4Address(value) if isinstance(value, str) else None
+    except ValueError:
+        addr = None
+    # Documentation networks are valid in examples, never accepted as VPS addresses.
+    examples = ("192.0.2.", "198.51.100.", "203.0.113.")
+    require(addr and (addr.is_global or value.startswith(examples))
+            and not addr.is_multicast and not addr.is_reserved, "Нужен публичный IPv4 для local_ip")
+    return str(addr)
+
+
+def endpoint(out):
+    data = out["settings"]
+    return data.get("vnext", data.get("servers", [data]))[0]
+
+
 def parse_outbounds(raw):
     require(len(raw) <= 1024 * 1024, "outbounds.json больше 1 МиБ")
     rows = json.loads(raw, object_pairs_hook=unique)
@@ -41,15 +64,20 @@ def parse_outbounds(raw):
     names, ports = set(), set()
     for i, row in enumerate(rows, 1):
         err = f"Выход №{i}. "
-        require(isinstance(row, dict) and set(row) == {"name", "port", "outbound"},
-                err + "Нужны только поля name, port, outbound")
-        name, port, out = row["name"], row["port"], row["outbound"]
+        require(isinstance(row, dict) and set(row) in ({"name", "port", "outbound"},
+                                                       {"name", "port", "local_ip"}),
+                err + "Нужны name, port и ровно одно из local_ip или outbound")
+        name, port = row["name"], row["port"]
         require(isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", name)
                 and name not in names | {"direct", "block"}, err + "Нужно уникальное имя")
         require(type(port) is int and 1024 <= port <= 65535 and port not in ports | RESERVED,
                 err + "Локальный порт занят в конфигурации, зарезервирован или неверен")
         names.add(name)
         ports.add(port)
+        if "local_ip" in row:
+            ipv4_source(row["local_ip"])
+            continue
+        out = row["outbound"]
         require(isinstance(out, dict) and out.keys() <= {"tag", "protocol", "settings", "streamSettings", "mux"}
                 and out.get("protocol") in ("socks", "vless", "vmess", "trojan", "shadowsocks", "http"),
                 err + "Нужен клиентский outbound Xray. См. README.md")
@@ -78,7 +106,7 @@ def validate_domain(domain):
 def panel_allow(allow):
     nets = []
     for value in allow.split(","):
-        require("%" not in value, "Недопустимый IP в PANEL_ALLOW")
+        require("%" not in value, "Недопустимый IP в списке доступа")
         try:
             net = ipaddress.ip_network(value)
         except ValueError:
@@ -113,13 +141,21 @@ def parse_env(raw, rows):
         if line.startswith("#") or not line:
             continue
         key, sep, value = line.partition("=")
-        require(sep and key in FIELDS and key not in cfg and not re.search(r"\s", value),
+        require(sep and key in FIELDS | OPTIONS.keys() and key not in cfg and not re.search(r"\s", value),
                 f"Проверьте config.env, строка {i}")
         cfg[key] = value
     # Resolve once for both outputs and the applied state, including pre-TIMEZONE configs.
     if cfg.get("TIMEZONE", "") in ("", "auto"):
         cfg["TIMEZONE"] = system_timezone()
-    require(set(cfg) == FIELDS, "Пропущены поля: " + ", ".join(sorted(FIELDS - cfg.keys())))
+    require(FIELDS <= cfg.keys(), "Пропущены поля: " + ", ".join(sorted(FIELDS - cfg.keys())))
+    cfg = OPTIONS | cfg
+    require(cfg["DEPLOY_MODE"] in ("legacy", "host"), "DEPLOY_MODE=legacy или host")
+    for field in ("CPA_SHARED_DOMAIN", "REMNA_NODE_ENABLED", "METRICS_ENABLED"):
+        require(cfg[field] in ("true", "false"), f"{field}=true или false")
+    if cfg["DEPLOY_MODE"] == "legacy":
+        require(all(cfg[k] == v for k, v in OPTIONS.items()) and not any("local_ip" in row for row in rows),
+                "Сначала выполните миграцию legacy → host. См. README.md")
+    validate_options(cfg, rows)
     zone = cfg["TIMEZONE"]
     # Some Linux tzdb installations list "localtime", which changes meaning on the Mac.
     require(re.fullmatch(r"[A-Za-z0-9_+/-]+", zone) and zone not in {"localtime", "posixrules"}
@@ -132,7 +168,8 @@ def parse_env(raw, rows):
     api, panel, allow = cfg["API_DOMAIN"], cfg["PANEL_DOMAIN"], cfg["PANEL_ALLOW"]
     for domain in (api, panel):
         validate_domain(domain)
-    require(not api or api != panel, "Используйте разные домены для API и панели")
+    require(bool(api and api == panel) == (cfg["CPA_SHARED_DOMAIN"] == "true"),
+            "Общий домен API и панели требует одинаковых имён и CPA_SHARED_DOMAIN=true")
     require(bool(panel) == bool(allow), "Заполните PANEL_DOMAIN и PANEL_ALLOW вместе")
     if allow:
         cfg["PANEL_ALLOW"] = panel_allow(allow)
@@ -140,6 +177,50 @@ def parse_env(raw, rows):
     require(cfg["CPA_PROXY"] in names | {"", "direct"}, "Проверьте CPA_PROXY")
     require(cfg["PANEL_PROXY"] in names | {""}, "Проверьте PANEL_PROXY")
     return cfg
+
+
+def domains(cfg):
+    names = {cfg[k] for k in ("API_DOMAIN", "PANEL_DOMAIN") if cfg[k]}
+    if cfg["REMNA_NODE_ENABLED"] == "true":
+        names.add(cfg["REMNA_NODE_DOMAIN"])
+    if cfg["METRICS_ENABLED"] == "true":
+        names.add(cfg["METRICS_DOMAIN"])
+    return sorted(names)
+
+
+def validate_options(cfg, rows):
+    node, metrics = cfg["REMNA_NODE_DOMAIN"], cfg["METRICS_DOMAIN"]
+    used = {cfg["API_DOMAIN"], cfg["PANEL_DOMAIN"]}
+    for name in (node, metrics):
+        validate_domain(name)
+        require(not name or name not in used, "Для ноды и метрик нужны отдельные домены")
+        used.add(name)
+    if cfg["METRICS_ENABLED"] == "true":
+        require(metrics and cfg["METRICS_ALLOW"], "Заполните METRICS_DOMAIN и METRICS_ALLOW")
+    if cfg["METRICS_ALLOW"]:
+        cfg["METRICS_ALLOW"] = panel_allow(cfg["METRICS_ALLOW"])
+    address = cfg["REMNA_PANEL_IP"]
+    if address:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            raise ValueError("REMNA_PANEL_IP требует один IP") from None
+        require("%" not in address and not (ip.is_multicast or ip.is_unspecified or ip.is_loopback),
+                "Проверьте REMNA_PANEL_IP")
+    port = cfg["REMNA_NODE_PORT"]
+    require(re.fullmatch("[1-9][0-9]{3,4}", port) and 1024 <= int(port) <= 65535
+            and int(port) not in RESERVED | {9100}, "Проверьте REMNA_NODE_PORT")
+    ports = {row["port"] for row in rows}
+    if cfg["DEPLOY_MODE"] == "host":
+        require(9100 not in ports, "Порт 9100 зарезервирован для Node Exporter")
+    if cfg["REMNA_NODE_ENABLED"] == "true":
+        require(node and address and int(port) not in ports,
+                "Проверьте REMNA_NODE_DOMAIN, REMNA_PANEL_IP и конфликт REMNA_NODE_PORT")
+        for row in rows:
+            if "outbound" in row:
+                remote = endpoint(row["outbound"])
+                require(remote["address"].lower().rstrip(".") != node or remote["port"] != 443,
+                        "Нельзя направить выход в собственную ноду")
 
 
 def load():

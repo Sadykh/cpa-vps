@@ -22,7 +22,14 @@ def row(name="one", port=10801, target=35201):
 
 
 ROWS = [row(), row("two", 10802, 35202)]
-DEFAULT = (s.ROOT / "config.env.example").read_text()
+DEFAULT = """PANEL=omc
+TIMEZONE=auto
+API_DOMAIN=
+PANEL_DOMAIN=
+PANEL_ALLOW=
+CPA_PROXY=
+PANEL_PROXY=
+"""
 
 
 def cfg(**fields):
@@ -323,7 +330,7 @@ class SettingsTests(unittest.TestCase):
 
     def test_init_and_plan_no_leaks(self):
         with tempfile.TemporaryDirectory() as work:
-            for name in ("config.env.example", "deploy.sh", "deploy.py", "settings.py", "host.py", "wizard.py"):
+            for name in ("config.env.example", "deploy.sh", "deploy.py", "settings.py", "host.py", "wizard.py", "preflight.py"):
                 shutil.copy2(s.ROOT / name, work)
             def run(command):
                 return subprocess.run(["./deploy.sh", command], cwd=work, text=True,

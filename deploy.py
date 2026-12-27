@@ -10,9 +10,10 @@ import uuid
 
 import host
 import wizard
+import preflight
 from host import DATA, ENV, ETC, compose
-from settings import (ROOT, STATE, caddy, claude_settings, initial_cpa, load, omc_config,
-                      parse_outbounds, private, require, urls, xray)
+from settings import (ROOT, STATE, OPTIONS, domains, caddy, claude_settings, initial_cpa, load, omc_config,
+                      parse_env, parse_outbounds, private, require, urls, xray)
 
 APPLIED = STATE / "applied.json"
 CLAUDE_SETTINGS = STATE / "claude/settings.json"
@@ -21,24 +22,64 @@ CLAUDE_SETTINGS = STATE / "claude/settings.json"
 def init(interactive=False):
     config = ROOT / "config.env"
     outbounds = ROOT / "outbounds.json"
-    if interactive or not config.exists():
-        existing = private(config) if config.exists() else None
-        raw = existing if existing is not None else (ROOT / "config.env.example").read_text()
-        if interactive:
-            rows = parse_outbounds(private(outbounds)) if outbounds.exists() else []
-            try:
-                raw = wizard.configure(raw, rows)
-            except (EOFError, KeyboardInterrupt):
-                sys.exit("\nНастройка отменена. Входные файлы не изменены.")
+    key_path = ETC / "remnanode.key"
+    existing = private(config) if config.exists() else None
+    raw = existing if existing is not None else (ROOT / "config.env.example").read_text()
+    original = private(outbounds) if outbounds.exists() else None
+    rows = parse_outbounds(original if original is not None else "[]")
+    before = len(rows)
+    secret = None
+    if interactive:
+        try:
+            raw, secret = wizard.configure(raw, rows, key_path.exists())
+        except (EOFError, KeyboardInterrupt):
+            sys.exit("\nНастройка отменена. Входные файлы не изменены.")
+    parse_env(raw, rows)
+    changes = {}
+    try:
+        if secret:
+            host.directory(ETC)
+            require(not key_path.exists(), "Ключ ноды уже существует")
+            changes[key_path] = None
+            host.atomic(key_path, secret + "\n")
+        if original is None or before != len(rows):
+            changes[outbounds] = original
+            host.atomic(outbounds, json.dumps(rows, indent=2, ensure_ascii=False) + "\n")
         if raw != existing:
+            changes[config] = existing
             host.atomic(config, raw)
-            print("Создан config.env" if existing is None else "Обновлён config.env")
-    if not outbounds.exists():
-        host.atomic(outbounds, "[]\n")
-        print("Создан outbounds.json")
+    except (Exception, KeyboardInterrupt):
+        restore(changes)
+        raise
+    for path in changes:
+        print("Обновлён", path.name)
+
+
+def preview(cfg, rows):
+    previous = host.current_env()
+    before = previous.get("CVPS_MODE", "legacy")
+    if previous and before != cfg["DEPLOY_MODE"]:
+        print("Смена режима", before, "→", cfg["DEPLOY_MODE"], "требует явной миграции и копии.")
+        print("Меняются сетевой режим, привязки CPA и панели. Публичный Caddy заменяется Nginx.")
+    try:
+        items = containers() if previous and sys.platform == "linux" else {}
+        for error in preflight.inspect(cfg, rows, items):
+            print("Внимание:", error)
+    except (OSError, subprocess.SubprocessError):
+        print("Проверьте доступ к локальному Docker Engine и iproute2.")
+    if cfg["REMNA_NODE_ENABLED"] == "true":
+        print("Нода ожидает проверки A2 на стенде. Установка пока отключена.")
 
 
 def plan(cfg, rows):
+    print("Режим:", cfg["DEPLOY_MODE"])
+    print("TCP:", ", ".join(f"{p} → {owner}" for p, owner in sorted(preflight.expected(cfg, rows).items())))
+    if cfg["PANEL_DOMAIN"]:
+        print("PANEL_ALLOW:", cfg["PANEL_ALLOW"])
+    if cfg["REMNA_NODE_ENABLED"] == "true":
+        print("Нода:", cfg["REMNA_NODE_DOMAIN"], "управление только с", cfg["REMNA_PANEL_IP"])
+    if cfg["METRICS_ENABLED"] == "true":
+        print("Метрики: https://" + cfg["METRICS_DOMAIN"] + "/metrics, только с", cfg["METRICS_ALLOW"])
     omc = cfg["PANEL"] == "omc"
     print("Панель:", "Oh My CPA" if omc else "CLI Proxy API Management Center")
     print("Часовой пояс CLIProxyAPI и Claude Code:", cfg["TIMEZONE"])
@@ -50,10 +91,12 @@ def plan(cfg, rows):
         print("PANEL_DOMAIN: https://" + cfg["PANEL_DOMAIN"] + page)
     if not rows:
         print("Xray выключен.")
+    elif cfg["DEPLOY_MODE"] == "host":
+        print("SOCKS5 на 127.0.0.1 VPS")
     else:
         print("SOCKS5 внутри контейнеров CPA, панели и Xray")
-    for name, url in urls(rows).items():
-        print(f"{name:20} {url}")
+    for row, (name, url) in zip(rows, urls(rows).items()):
+        print(f"{name:20} {url}", row.get("local_ip", "внешний прокси"))
     print("CPA_PROXY:", cfg["CPA_PROXY"] or "из настроек CPA")
     if omc:
         print("PANEL_PROXY:", cfg["PANEL_PROXY"] or "не задан")
@@ -235,6 +278,7 @@ def show_claude_path(cfg):
 
 def deploy(cfg, rows, proxy_only=False):
     previous = host.current_env()
+    require(cfg["DEPLOY_MODE"] == "legacy", "Режим host пока доступен только для plan")
     if not proxy_only:
         prepare(cfg, rows)
     files = rendered(cfg, rows)
@@ -317,7 +361,9 @@ def main():
         parser.error("Режим ввода доступен только для init и deploy")
     try:
         if cmd == "plan":
-            plan(*load())
+            cfg, rows = load()
+            plan(cfg, rows)
+            preview(cfg, rows)
             return
         with host.lock():
             if cmd in ("status", "logs", "down"):
@@ -341,7 +387,7 @@ def main():
             if cmd == "deploy":
                 deploy(cfg, rows)
                 return
-            require(APPLIED.exists() and json.loads(APPLIED.read_text()) == cfg and host.current_env(),
+            require(APPLIED.exists() and (OPTIONS | json.loads(APPLIED.read_text())) == cfg and host.current_env(),
                     "Сначала выполните deploy с этим config.env")
             if cmd == "proxy":
                 deploy(cfg, rows, proxy_only=True)

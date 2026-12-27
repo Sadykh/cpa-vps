@@ -1,0 +1,7 @@
+[
+  {"name": "ip1", "port": 10801, "local_ip": "203.0.113.10"},
+  {"name": "ip2", "port": 10802, "local_ip": "203.0.113.11"},
+  {"name": "office", "port": 10803, "outbound": {
+    "protocol": "socks", "settings": {"address": "192.0.2.10", "port": 1080}
+  }}
+]
