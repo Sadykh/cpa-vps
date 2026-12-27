@@ -7,6 +7,8 @@ error_log stderr crit;
 events { worker_connections 2048; }
 """
 HTTP = """http {
+    map_hash_bucket_size 512;
+    server_names_hash_bucket_size 512;
     access_log off;
     server_tokens off;
     client_body_temp_path /tmp/body;
@@ -64,6 +66,7 @@ def routes(cfg):
 
 def stream(names):
     result = """stream {
+    map_hash_bucket_size 512;
     map $ssl_preread_server_name $backend {
         default unix:/run/proxy/reject.sock;
 """

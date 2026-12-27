@@ -563,6 +563,8 @@ def main():
             elif cmd == "proxy":
                 deploy(cfg, rows, proxy_only=True)
             elif cmd == "settings":
+                if cfg["DEPLOY_MODE"] == "host":
+                    check_network(containers(), services(cfg, rows), cfg, rows, proxy_only=True)
                 write_claude_settings(cfg)
                 show_claude_path(cfg)
             else:
