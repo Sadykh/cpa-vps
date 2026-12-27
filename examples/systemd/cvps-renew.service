@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew CPA VPS HTTPS certificates
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/automation-vps
+ExecStart=/root/automation-vps/deploy.sh renew

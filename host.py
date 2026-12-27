@@ -175,6 +175,8 @@ def install_source():
 
 def image_tag(role, arch, mode="legacy"):
     pins = json.loads((ROOT / "releases.json").read_text())
+    if role in ("nginx", "node-exporter"):
+        return pins["images"][role]
     source = role == "cpa" and mode == "host"
     binary = (pins["host_source"]["sha256"] + arch if source else
               pins["caddy" if role == "management" else role][arch]["binary_sha256"])
@@ -190,7 +192,13 @@ def image_tag(role, arch, mode="legacy"):
 def build(roles, env, arch, env_file=ENV):
     missing = []
     for role in roles:
-        image = f"{PROJECT}-{role}:" + env["CVPS_" + role.upper()]
+        ref = env["CVPS_" + role.upper().replace("-", "_")]
+        if role in ("nginx", "node-exporter"):
+            if subprocess.run(["docker", "image", "inspect", ref], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode:
+                run("docker", "pull", ref)
+            continue
+        image = f"{PROJECT}-{role}:" + ref
         if subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL).returncode:
             if role == "cpa" and env.get("CVPS_MODE") == "host":

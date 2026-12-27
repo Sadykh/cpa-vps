@@ -145,3 +145,32 @@ class HostNetwork(unittest.TestCase):
                           ("tcp", "127.0.0.1", 18317, {111}), ("tcp", "127.0.0.1", 8317, set())]:
                 with patch("preflight.listeners", return_value=ports + [wrong]), self.assertRaises(ValueError):
                     deploy.check_network(items, items, config())
+
+
+class Ingress(unittest.TestCase):
+    def test_select_services(self):
+        import reverse_proxy
+        self.assertEqual(reverse_proxy.nginx(config()), "")
+        self.assertEqual(deploy.services(config(), []), ["cpa", "omc"])
+        cfg = config(API_DOMAIN="api.test", PANEL_DOMAIN="ui.test", PANEL_ALLOW="192.0.2.1")
+        self.assertEqual(deploy.services(cfg, []), ["cpa", "omc", "nginx"])
+        self.assertNotIn("ssl_certificate", reverse_proxy.nginx(cfg, True))
+        self.assertNotIn("metrics.sock", reverse_proxy.nginx(cfg))
+        self.assertNotIn("cpa:8317", reverse_proxy.nginx(cfg))
+        self.assertIn("proxy_buffering off", reverse_proxy.nginx(cfg))
+        self.assertIn("proxy_read_timeout 1h", reverse_proxy.nginx(cfg))
+        self.assertNotIn("18317", reverse_proxy.nginx(config(API_DOMAIN="api.test")))
+        self.assertNotIn(":8317", reverse_proxy.nginx(config(PANEL_DOMAIN="ui.test", PANEL_ALLOW="192.0.2.1")))
+
+    def test_renew_rollback(self):
+        import tls
+        with tempfile.TemporaryDirectory() as work:
+            crt = Path(work) / "name.crt"
+            crt.write_text("before")
+            with patch("tls.stage", return_value={crt: "new"}), \
+                    patch("host.current_env", return_value={"CVPS_NGINX": "image"}), \
+                    patch("tls.reload_nginx") as reload_nginx, \
+                    patch("tls.verify", side_effect=ValueError("test failure")), self.assertRaises(ValueError):
+                tls.renew(config(API_DOMAIN="api.test"))
+            self.assertEqual(crt.read_text(), "before")
+            self.assertEqual(reload_nginx.call_count, 2)

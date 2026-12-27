@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 
 import cpa_config
+import tls
 
 import host
 import wizard
@@ -113,6 +114,8 @@ def services(cfg, rows):
         roles.append("xray")
     if cfg["DEPLOY_MODE"] == "legacy" and caddy(cfg):
         roles.append("caddy")
+    if cfg["DEPLOY_MODE"] == "host" and domains(cfg):
+        roles.append("nginx")
     return roles
 
 
@@ -120,7 +123,7 @@ def prepare(cfg, rows):
     host.directory(ETC)
     host.directory(DATA)
     for role in services(cfg, rows):
-        if role not in ("xray", "management"):
+        if role in ("cpa", "omc", "caddy"):
             host.directory(DATA / role, service=True)
     host.directory(DATA / "cpa/auth", service=True)
     management = host.key("management.key")
@@ -159,6 +162,7 @@ def environment(cfg, rows, files, arch):
         values["CVPS_PANEL_PROXY"] = urls(rows).get(cfg["PANEL_PROXY"], "")
     if cfg["DEPLOY_MODE"] == "host":
         values["CVPS_MODE"] = "host"
+        values.update(CVPS_UID=str(host.UID), CVPS_GID=str(host.GID))
     for role in roles:
         values["CVPS_" + role.upper()] = host.image_tag(role, arch, cfg["DEPLOY_MODE"])
     # Compose doesn't track edits of a bind-mounted file. Change only the affected container.
@@ -219,6 +223,8 @@ def verify(cfg, rows, command="verify"):
                 "Проверьте PANEL_PROXY и выполните deploy")
     for path, value in rendered(cfg, rows).items():
         require(path.is_file() and path.read_text() == value, f"Изменён {path.name}. Выполните deploy")
+    if "nginx" in items:
+        tls.verify(cfg)
     params = {"ports": {r["name"]: r["port"] for r in rows}}
     if command != "exits":
         params.update(role=cfg["PANEL"], management=host.key("management.key"),
@@ -268,7 +274,7 @@ def restore(changes):
         if content is None:
             path.unlink(missing_ok=True)
         else:
-            host.atomic(path, content, service=path.parent in (ETC, DATA / "cpa"))
+            host.atomic(path, content, service=path.parent in (ETC, DATA / "cpa", tls.ETC))
 
 
 def write_claude_settings(cfg, changes=None):
@@ -306,7 +312,7 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
     if migrate:
         require(previous and old and "cpamp" not in old, "Нужна работающая установка legacy. Сначала обновите её")
     if mode == "host":
-        require(not domains(cfg), "Пока разрешён только SSH")
+        require(cfg["METRICS_ENABLED"] != "true", "Мониторинг ещё не подключён")
         errors = preflight.inspect(cfg, rows, old, proxy_only)
         require(not errors, "\n".join(errors))
     if not proxy_only:
@@ -354,6 +360,10 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
             stopped = True
             compose("--profile", "*", "down")
             require(path_cpa.read_bytes().decode() == original, "Конфиг CPA изменился во время миграции")
+        if "nginx" in roles and not proxy_only:
+            live = old.get("nginx", {}).get("State", {}).get("Running", False)
+            certs = tls.stage(cfg, env["CVPS_NGINX"], live)
+            tls.publish(certs, changes)
         if mode == "host" and local != original:
             changes[path_cpa] = original
             host.atomic(path_cpa, local, service=True)
@@ -370,6 +380,8 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
                 compose("--profile", "*", "rm", "-sf", "caddy")
             remove_legacy_panel(old)
         start(roles, proxy_only)
+        if "nginx" in old and "nginx" in roles and any(p.parent == tls.ETC for p in changes):
+            tls.reload_nginx()
         verify(cfg, rows, "apply")
         if not proxy_only:
             write_claude_settings(cfg, changes)
@@ -388,6 +400,8 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
         elif (started or stopped) and previous and old:
             print("Восстанавливаю предыдущий набор контейнеров", file=sys.stderr)
             start(list(old), proxy_only)
+            if "nginx" in old and any(p.parent == tls.ETC for p in changes):
+                tls.reload_nginx()
         raise
     finally:
         candidate_env.unlink(missing_ok=True)
@@ -417,7 +431,7 @@ def check_backup(path):
 def main():
     parser = argparse.ArgumentParser(prog="./deploy.sh", description="CLIProxyAPI в Docker Compose")
     parser.add_argument("command", choices=["init", "plan", "deploy", "settings", "proxy", "verify", "exits",
-                                            "status", "logs", "down", "migrate"])
+                                            "status", "logs", "down", "migrate", "renew"])
     parser.add_argument("--backup", type=Path, help="архив age для migrate")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--interactive", action="store_true", help="повторно выбрать панель и домены")
@@ -464,7 +478,9 @@ def main():
                 return
             require(APPLIED.exists() and (OPTIONS | json.loads(APPLIED.read_text())) == cfg and host.current_env(),
                     "Сначала выполните deploy с этим config.env")
-            if cmd == "proxy":
+            if cmd == "renew":
+                tls.renew(cfg)
+            elif cmd == "proxy":
                 deploy(cfg, rows, proxy_only=True)
             elif cmd == "settings":
                 write_claude_settings(cfg)

@@ -330,7 +330,7 @@ class SettingsTests(unittest.TestCase):
 
     def test_init_and_plan_no_leaks(self):
         with tempfile.TemporaryDirectory() as work:
-            for name in ("config.env.example", "deploy.sh", "deploy.py", "settings.py", "host.py", "wizard.py", "preflight.py", "cpa_config.py"):
+            for name in ("config.env.example", "deploy.sh", "deploy.py", "settings.py", "host.py", "wizard.py", "preflight.py", "cpa_config.py", "reverse_proxy.py", "tls.py"):
                 shutil.copy2(s.ROOT / name, work)
             def run(command):
                 return subprocess.run(["./deploy.sh", command], cwd=work, text=True,

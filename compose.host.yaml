@@ -101,3 +101,23 @@ services:
     volumes:
       - ./state/data/omc:/var/lib/claude-vps/omc
       - ./state/etc/omc.env:/etc/claude-vps/omc.env:ro
+
+  nginx:
+    <<: *common
+    profiles: [nginx]
+    image: "${CVPS_NGINX:-nginx:1.30.9@sha256:3365b0811db5367912f2591c660ec6b4ec3795f3a9e02f675104d1bd25bbb652}"
+    # Drop privileges before starting Nginx, retaining only the low-port capability.
+    user: "0:0"
+    cap_add: [NET_BIND_SERVICE, SETUID, SETGID]
+    entrypoint: ["/usr/bin/setpriv", "--reuid=${CVPS_UID:-10001}", "--regid=${CVPS_GID:-10001}",
+                 "--clear-groups", "--inh-caps=+net_bind_service", "--ambient-caps=+net_bind_service", "/usr/sbin/nginx", "-e", "stderr"]
+    command: ["-c", "/etc/cvps/nginx.conf", "-g", "daemon off;"]
+    volumes:
+      - ./state/etc/nginx:/etc/cvps:ro
+      - ./state/acme-www:/var/www/acme:ro
+    tmpfs:
+      - /tmp:mode=1777,nosuid,nodev,size=32m
+      - /run/proxy:mode=0700,uid=${CVPS_UID:-10001},gid=${CVPS_GID:-10001},nosuid,nodev,size=1m
+    healthcheck:
+      <<: *health
+      test: ["CMD-SHELL", "curl -qsS --max-time 3 -o /dev/null http://127.0.0.1/"]
