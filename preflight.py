@@ -76,8 +76,10 @@ def expected(cfg, rows):
     return want
 
 
-def port_errors(cfg, rows, items, *, verify=False, proxy_only=False):
+def port_errors(cfg, rows, items, *, verify=False, proxy_only=False, main_only=False):
     want = expected(cfg, rows)
+    if main_only:
+        want = {p: role for p, role in want.items() if role != "remnanode"}
     if proxy_only:
         want = {p: role for p, role in want.items() if role in ("xray", "cpa", cfg["PANEL"])}
     public = {p: set() for p, role in want.items() if role == "nginx"}
@@ -142,6 +144,8 @@ def inspect(cfg, rows, items, proxy_only=False):
     if cfg["DEPLOY_MODE"] == "host" and not proxy_only and any(
             not (STATE / "certificates" / name).is_dir() for name in domains(cfg)):
         needed.append("certbot")
+    if not proxy_only and cfg["REMNA_NODE_ENABLED"] == "true":
+        needed.extend(["nft", "systemctl"])
     missing = [exe for exe in needed if not shutil.which(exe)]
     if cfg["DEPLOY_MODE"] == "host" and not importlib.util.find_spec("yaml"):
         missing.append("python3-yaml")

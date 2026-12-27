@@ -1,6 +1,8 @@
 """Issue per-name certificates and stage a complete private Nginx configuration."""
+import os
 import socket
 import ssl
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -12,6 +14,31 @@ from settings import STATE, domains, private, require
 ETC = host.ETC / "nginx"
 WEB = STATE / "acme-www"
 ACME = STATE / "acme"
+RUN = STATE / "run"
+
+
+def sockets(*, prepare=False):
+    """Only Xray can create its socket. Only the Nginx UID can create the stub."""
+    if prepare:
+        host.directory(RUN)
+    require(not RUN.is_symlink() and RUN.is_dir() and RUN.stat().st_mode & 0o077 == 0,
+            "Проверьте state/run")
+    for role, uid, mode in (("xray", os.geteuid(), 0o2710), ("stub", host.UID, 0o700)):
+        path = RUN / role
+        if prepare and not path.exists():
+            host.directory(path)
+            if os.geteuid() == 0:
+                os.chown(path, uid, host.GID)
+            path.chmod(mode)
+        info = path.lstat()
+        require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == mode
+                and info.st_uid == uid and info.st_gid == host.GID, f"Неверные права каталога {path}")
+        sock = path / (role + ".sock")
+        if sock.exists() or sock.is_symlink():
+            st = sock.lstat()
+            require(stat.S_ISSOCK(st.st_mode) and st.st_uid == uid and st.st_gid == host.GID
+                    and (role != "xray" or stat.S_IMODE(st.st_mode) == 0o660),
+                    f"Проверьте тип и права {sock}")
 
 
 def issue(name):
@@ -79,6 +106,7 @@ def reload_nginx():
 
 
 def verify(cfg):
+    sockets()
     require((ETC / "nginx.conf").read_text() == nginx(cfg), "Изменён nginx.conf. Выполните deploy")
     test_active()
     for role in ("cpa", "metrics"):
@@ -86,21 +114,24 @@ def verify(cfg):
                 role == "metrics" and cfg["METRICS_ENABLED"] == "true"):
             host.compose("exec", "-T", "--user", host.USER, "nginx", "sh", "-ec",
                          f'test -S /run/proxy/{role}.sock && test "$(stat -c %a /run/proxy)" = 700')
-    context = ssl.create_default_context()
     for name in domains(cfg):
         # Renewal of unrelated domains must not depend on the inbound node.
-        if name == cfg["REMNA_NODE_DOMAIN"]:
-            continue
-        leaf = (ETC / (name + ".crt")).read_text().split("-----END CERTIFICATE-----")[0]
-        expected = ssl.PEM_cert_to_DER_cert(leaf + "-----END CERTIFICATE-----")
-        for _ in range(20):
-            with socket.create_connection(("127.0.0.1", 443), timeout=4) as client:
-                with context.wrap_socket(client, server_hostname=name) as sock:
-                    if sock.getpeercert(binary_form=True) == expected:
-                        break
-            time.sleep(0.25)
-        else:
-            raise ValueError(f"Nginx не применил сертификат {name}")
+        if name != cfg["REMNA_NODE_DOMAIN"]:
+            check_certificate(name)
+
+
+def check_certificate(name):
+    context = ssl.create_default_context()
+    leaf = (ETC / (name + ".crt")).read_text().split("-----END CERTIFICATE-----")[0]
+    expected = ssl.PEM_cert_to_DER_cert(leaf + "-----END CERTIFICATE-----")
+    for _ in range(20):
+        with socket.create_connection(("127.0.0.1", 443), timeout=4) as client:
+            with context.wrap_socket(client, server_hostname=name) as sock:
+                if sock.getpeercert(binary_form=True) == expected:
+                    break
+        time.sleep(0.25)
+    else:
+        raise ValueError(f"Nginx не применил сертификат {name}")
 
 
 def publish(files, changes):

@@ -17,6 +17,7 @@ import tls
 import host
 import wizard
 import preflight
+import remnanode
 from host import DATA, ENV, ETC, compose
 from settings import (ROOT, STATE, OPTIONS, domains, caddy, claude_settings, initial_cpa, load, omc_config,
                       parse_env, parse_outbounds, private, prometheus, require, urls, xray)
@@ -69,12 +70,15 @@ def preview(cfg, rows, migration=False):
         print("Меняются сетевой режим, привязки CPA и панели. Публичный Caddy заменяется Nginx.")
     try:
         items = containers() if previous and sys.platform == "linux" else {}
+        if remnanode.enabled(cfg) and sys.platform == "linux":
+            items.update(remnanode.containers())
+            remnanode.owned()
         for error in preflight.inspect(cfg, rows, items):
             print("Внимание:", error)
     except (OSError, subprocess.SubprocessError):
         print("Проверьте доступ к локальному Docker Engine и iproute2.")
     if cfg["REMNA_NODE_ENABLED"] == "true":
-        print("Нода ожидает проверки A2 на стенде. Установка пока отключена.")
+        print("Отдельный проект", remnanode.PROJECT, "в /opt/remnanode. Управление защищает nftables.")
 
 
 def warn_ports(rows):
@@ -143,6 +147,8 @@ def prepare(cfg, rows):
     for role in services(cfg, rows):
         if role in ("cpa", "omc", "caddy"):
             host.directory(DATA / role, service=True)
+        if role == "nginx":
+            tls.sockets(prepare=True)
     host.directory(DATA / "cpa/auth", service=True)
     management = host.key("management.key")
     path = DATA / "cpa/config.yaml"
@@ -229,7 +235,8 @@ def check_network(items, roles, cfg=None, rows=(), proxy_only=False):
                 f"Неожиданная публикация портов у {role}")
 
     if cfg and cfg["DEPLOY_MODE"] == "host":
-        errors = preflight.port_errors(cfg, rows, items, verify=True, proxy_only=proxy_only)
+        # The independent node may still be starting during installation.
+        errors = preflight.port_errors(cfg, rows, items, verify=True, proxy_only=proxy_only, main_only=True)
         require(not errors, "\n".join(errors))
 
 
@@ -247,6 +254,8 @@ def verify(cfg, rows, command="verify", *, proxy_only=False):
         require(path.is_file() and path.read_text() == value, f"Изменён {path.name}. Выполните deploy")
     if not proxy_only and "nginx" in items:
         tls.verify(cfg)
+    if command == "verify" and not proxy_only and remnanode.enabled(cfg):
+        remnanode.verify(cfg)
     if not proxy_only and "node-exporter" in items:
         exporter = items["node-exporter"]
         require(exporter["HostConfig"]["PidMode"] == "host"
@@ -350,15 +359,19 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
            applied.get("DEPLOY_MODE", "legacy") if applied else mode)
     require((was == "legacy" and mode == "host") if migrate else mode == was,
             "Смена режима требует явной миграции legacy → host. См. README.md")
-    require(cfg["REMNA_NODE_ENABLED"] != "true", "Нода требует проверки A2 на стенде. Установка отключена")
     old = containers() if previous else {}
     if migrate:
         require(previous and "cpa" in old and "cpamp" not in old, "Нужна работающая установка legacy. Сначала обновите её")
+    inventory = dict(old)
+    manage_node = not proxy_only and (remnanode.enabled(cfg) or applied.get("REMNA_NODE_ENABLED") == "true")
+    if manage_node:
+        inventory.update(remnanode.containers())
     if mode == "host":
-        errors = preflight.inspect(cfg, rows, old, proxy_only)
+        errors = preflight.inspect(cfg, rows, inventory, proxy_only)
         require(not errors, "\n".join(errors))
     if not proxy_only:
         prepare(cfg, rows)
+    node = remnanode.Change(cfg) if manage_node else None
     path_cpa = DATA / "cpa/config.yaml"
     if mode == "host":
         original = path_cpa.read_bytes().decode()
@@ -396,7 +409,7 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
                 finally:
                     candidate.unlink(missing_ok=True)
         if mode == "host":
-            errors = preflight.inspect(cfg, rows, old, proxy_only)
+            errors = preflight.inspect(cfg, rows, inventory, proxy_only)
             require(not errors, "\n".join(errors))
         certs = None
         if migrate and "nginx" in roles and all((STATE / "certificates" / name).is_dir() for name in domains(cfg)):
@@ -443,8 +456,15 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
             path = ROOT / "config.env"
             changes[path] = private(path)
             host.atomic(path, migration_settings(changes[path]))
+        if node:
+            node.apply()
         host.atomic(APPLIED, json.dumps(cfg))
     except (Exception, KeyboardInterrupt):
+        if node and node.changed:
+            try:
+                node.rollback()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                print("Не удалось вернуть состояние ноды. Проверьте node-status и firewall.", file=sys.stderr)
         if started and (migrate or not old):
             # Never put a wildcard bind back while the host-network CPA is running.
             compose("--profile", "*", "down")
@@ -482,10 +502,10 @@ def check_backup(path):
             "Не совпала контрольная сумма копии. См. BACKUP.md")
 
 
-def diagnostics():
+def diagnostics(items=None):
     # Upstream logs can contain credentials, full OAuth URLs and provider responses.
     # Limit output to known severity names, status codes and diagnostic categories.
-    for role, item in sorted(containers().items()):
+    for role, item in sorted((containers() if items is None else items).items()):
         result = subprocess.run(["docker", "logs", "--tail", "60", item["Id"]],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True)
         summary = Counter()
@@ -507,7 +527,9 @@ def diagnostics():
 def main():
     parser = argparse.ArgumentParser(prog="./deploy.sh", description="CLIProxyAPI в Docker Compose")
     parser.add_argument("command", choices=["init", "plan", "deploy", "settings", "proxy", "verify", "exits",
-                                            "status", "logs", "down", "migrate", "renew"])
+                                            "status", "logs", "down", "migrate", "renew", "node-install",
+                                            "node-status", "node-logs", "node-restart", "node-update"])
+    parser.add_argument("--socks-port", type=int, help="локальный SOCKS5 клиента для node-status")
     parser.add_argument("--migrate", action="store_true", help="предпросмотр перехода на host в plan")
     parser.add_argument("--backup", type=Path, help="архив age для migrate")
     mode = parser.add_mutually_exclusive_group()
@@ -515,12 +537,14 @@ def main():
     mode.add_argument("--non-interactive", action="store_true", help="пропустить вопросы при установке")
     args = parser.parse_args()
     cmd = args.command
+    if args.socks_port is not None and cmd != "node-status":
+        parser.error("--socks-port доступен только для node-status")
     if args.migrate and cmd != "plan":
         parser.error("--migrate доступен только для plan")
     if args.backup and cmd != "migrate":
         parser.error("--backup доступен только для migrate")
-    if cmd not in ("init", "deploy") and (args.interactive or args.non_interactive):
-        parser.error("Режим ввода доступен только для init и deploy")
+    if cmd not in ("init", "deploy", "node-install") and (args.interactive or args.non_interactive):
+        parser.error("Режим ввода доступен для init, deploy и node-install")
     try:
         if cmd == "plan":
             cfg, rows = load()
@@ -531,17 +555,30 @@ def main():
             preview(cfg, rows, args.migrate)
             return
         with host.lock():
+            if cmd == "node-status":
+                remnanode.status()
+                if args.socks_port is not None:
+                    remnanode.probe(load()[0], args.socks_port)
+                return
+            if cmd == "node-logs":
+                require(remnanode.owned(), "Нода не установлена")
+                diagnostics(remnanode.containers())
+                return
             if cmd in ("status", "logs", "down"):
                 require(host.current_env(), "Сначала выполните deploy")
                 if cmd == "down":
+                    if APPLIED.exists() and json.loads(APPLIED.read_text()).get("REMNA_NODE_ENABLED") == "true":
+                        remnanode.Change({"REMNA_NODE_ENABLED": "false"}).apply()
                     remove_legacy_panel(containers())
                 if cmd == "logs":
                     diagnostics()
                     return
                 commands = {"status": ["ps", "-a"], "down": ["down"]}
                 compose("--profile", "*", *commands[cmd])
+                if cmd == "status" and remnanode.installed():
+                    remnanode.status()
                 return
-            if cmd in ("init", "deploy"):
+            if cmd in ("init", "deploy", "node-install"):
                 interactive = args.interactive or (not args.non_interactive and sys.stdin.isatty()
                                                     and not (ROOT / "config.env").exists())
                 if cmd == "init" or interactive:
@@ -558,12 +595,25 @@ def main():
                 return
             plan(cfg, rows)
             sys.stdout.flush()
-            if cmd == "deploy":
+            if cmd.startswith("node-"):
+                require(remnanode.enabled(cfg), "Включите REMNA_NODE_ENABLED в config.env или в мастере")
+            if cmd in ("deploy", "node-install"):
                 deploy(cfg, rows)
+                if remnanode.enabled(cfg):
+                    remnanode.status()
                 return
             require(APPLIED.exists() and (OPTIONS | json.loads(APPLIED.read_text())) == cfg and host.current_env(),
                     "Сначала выполните deploy с этим config.env")
-            if cmd == "renew":
+            if cmd in ("node-update", "node-restart"):
+                tls.sockets()
+                node = remnanode.Change(cfg, restart=cmd == "node-restart")
+                try:
+                    node.apply()
+                except (Exception, KeyboardInterrupt):
+                    node.rollback()
+                    raise
+                remnanode.status()
+            elif cmd == "renew":
                 tls.renew(cfg)
             elif cmd == "proxy":
                 deploy(cfg, rows, proxy_only=True)

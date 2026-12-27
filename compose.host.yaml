@@ -109,12 +109,29 @@ services:
     # Drop privileges before starting Nginx, retaining only the low-port capability.
     user: "0:0"
     cap_add: [NET_BIND_SERVICE, SETUID, SETGID]
-    entrypoint: ["/usr/bin/setpriv", "--reuid=${CVPS_UID:-10001}", "--regid=${CVPS_GID:-10001}",
-                 "--clear-groups", "--inh-caps=+net_bind_service", "--ambient-caps=+net_bind_service", "/usr/sbin/nginx", "-e", "stderr"]
+    entrypoint:
+      - /usr/bin/setpriv
+      - --reuid=${CVPS_UID:-10001}
+      - --regid=${CVPS_GID:-10001}
+      - --clear-groups
+      - --inh-caps=+net_bind_service
+      - --ambient-caps=+net_bind_service
+      - /bin/sh
+      - -ec
+      - |
+        if test -S /run/stub/stub.sock; then
+          # Never remove a live socket, even on an accidental second start.
+          if grep -Fq ' /run/stub/stub.sock' /proc/net/unix; then exit 1; else test $$? = 1; fi
+          rm /run/stub/stub.sock
+        fi
+        exec /usr/sbin/nginx -e stderr "$$@"
+      - nginx
     command: ["-c", "/etc/cvps/nginx.conf", "-g", "daemon off;"]
     volumes:
       - ./state/etc/nginx:/etc/cvps:ro
       - ./state/acme-www:/var/www/acme:ro
+      - ./state/run/xray:/run/xray:ro
+      - ./state/run/stub:/run/stub
     tmpfs:
       - /tmp:mode=1777,nosuid,nodev,size=32m
       - /run/proxy:mode=0700,uid=${CVPS_UID:-10001},gid=${CVPS_GID:-10001},nosuid,nodev,size=1m
@@ -132,4 +149,4 @@ services:
       - /:/host:ro,rslave
     healthcheck:
       <<: *health
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9100/metrics"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9100/"]
