@@ -442,6 +442,9 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
         start(roles, proxy_only)
         if "nginx" in old and "nginx" in roles and any(p.parent == tls.ETC for p in changes):
             tls.reload_nginx()
+        # A failed node change must not leave a new requests.proxy-url in CPA.
+        if node:
+            node.apply()
         verify(cfg, rows, "apply", proxy_only=proxy_only)
         if not proxy_only:
             write_claude_settings(cfg, changes)
@@ -456,8 +459,6 @@ def deploy(cfg, rows, proxy_only=False, *, migrate=False):
             path = ROOT / "config.env"
             changes[path] = private(path)
             host.atomic(path, migration_settings(changes[path]))
-        if node:
-            node.apply()
         host.atomic(APPLIED, json.dumps(cfg))
     except (Exception, KeyboardInterrupt):
         if node and node.changed:

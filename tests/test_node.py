@@ -54,6 +54,20 @@ class NodeFirewall(unittest.TestCase):
             self.assertTrue(remnanode.connected(POLICY))
             self.assertFalse(remnanode.connected(dict(POLICY, panel="192.0.2.2")))
 
+    def test_rollback_restores_live_table_not_just_saved_policy(self):
+        # After disable, the on-disk policy may equal the failed install's candidate.
+        for previous in (None, POLICY, dict(POLICY, port=2323)):
+            change = remnanode.Change.__new__(remnanode.Change)
+            change.changed = change.switched = True
+            change.was_running = False
+            change.was_guarded = previous is not None
+            change.old = previous or POLICY
+            change.new = POLICY
+            with tempfile.TemporaryDirectory() as work, patch("remnanode.HOME", Path(work) / "missing"), \
+                    patch("remnanode.UNIT", Path(work) / "absent"), patch("node_guard.transaction") as nft:
+                change.rollback()
+                nft.assert_called_once_with(previous, POLICY, apply=True)
+
 
 class NodeFiles(unittest.TestCase):
     def test_no_credentials_or_private_proxy_mounts(self):

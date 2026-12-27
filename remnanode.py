@@ -264,10 +264,11 @@ class Change:
             return
         if UNIT.is_file() and UNIT.read_text() == unit():
             stop()
-        if self.switched and self.new and self.new != self.old and node_guard.present(self.new):
-            node_guard.transaction(None, self.new, apply=True)
-        if self.was_guarded:
-            node_guard.transaction(self.old, self.old, apply=True)
+        if self.switched:
+            # A disabled installation retains policy.json but has no live table.
+            previous = self.old if self.was_guarded else None
+            if previous or self.new:
+                node_guard.transaction(previous, self.new, apply=True)
         if self.new and HOME.exists():
             write(self.before)
         if self.was_running:
@@ -295,8 +296,17 @@ def probe(cfg, port):
 
 def verify(cfg):
     require(owned() == candidate(cfg), "Изменилась конфигурация ноды. Выполните node-update")
+    check_unit(True)
     require(node_guard.present(policy(cfg)), "Нет firewall для порта управления")
-    require(ready(cfg), "Нода или её порт управления недоступны")
+    if active():
+        for _ in range(10):
+            if ready(cfg):
+                break
+            time.sleep(0.5)
+        else:
+            raise ValueError("Нода не открыла порт управления")
+    else:
+        raise ValueError("Служба Remnawave Node не запущена")
     # Reconnection after down or a reboot is asynchronous.
     for _ in range(30):
         if connected(policy(cfg)) and (tls.RUN / "xray/xray.sock").is_socket():
