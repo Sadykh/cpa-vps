@@ -251,7 +251,15 @@ def xray(rows):
         inbound = "local-" + tag
         config["inbounds"].append({"tag": inbound, "listen": "127.0.0.1", "port": row["port"],
                                    "protocol": "socks", "settings": {"auth": "noauth", "udp": False}})
-        config["outbounds"].append(dict(row["outbound"], tag=tag))
+        if "local_ip" in row:
+            # DNS must fail closed on AAAA-only names. Reject literal IPv6 before dialing.
+            config["routing"]["rules"].append({
+                "inboundTag": [inbound], "ip": ["::/0"], "outboundTag": "block"})
+            outbound = {"protocol": "freedom", "sendThrough": row["local_ip"],
+                        "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4"}}}
+        else:
+            outbound = row["outbound"]
+        config["outbounds"].append(dict(outbound, tag=tag))
         config["routing"]["rules"].append({"inboundTag": [inbound], "outboundTag": tag})
     return config
 

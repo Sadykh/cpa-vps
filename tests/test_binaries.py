@@ -98,3 +98,59 @@ class BinaryTests(unittest.TestCase):
             subprocess.run([CADDY, "validate", "--config", settings.ROOT / "management.Caddyfile",
                             "--adapter", "caddyfile"], cwd=work, check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+@unittest.skipUnless(XRAY and sys.platform == "linux", "Requires Linux and Xray")
+class FixedSourceTests(unittest.TestCase):
+    def test_fixed_source_and_failure(self):
+        # Linux routes the entire loopback /8 locally. No public traffic or host changes.
+        with ExitStack() as stack:
+            work = stack.enter_context(tempfile.TemporaryDirectory())
+            target = stack.enter_context(socket.socket())
+            target.bind(("127.0.0.1", 0))
+            target.listen(2)
+            target.settimeout(1.5)
+            v6 = stack.enter_context(socket.socket(socket.AF_INET6))
+            v6.bind(("::1", 0))
+            v6.listen(1)
+            v6.settimeout(1)
+            rows = []
+            for index, ip in enumerate(("127.0.0.2", "127.0.0.3", "192.0.2.222")):
+                sock = stack.enter_context(socket.socket())
+                sock.bind(("127.0.0.1", 0))
+                rows.append(dict(name=f"ip{index}", port=sock.getsockname()[1], local_ip=ip))
+                sock.close()
+            path = Path(work) / "xray.json"
+            path.write_text(json.dumps(settings.xray(rows)))
+            proc = stack.enter_context(subprocess.Popen(
+                [XRAY, "run", "-config", path], stdout=subprocess.DEVNULL))
+            stack.callback(proc.terminate)
+
+            def connect(row, listener):
+                for _ in range(60):
+                    try:
+                        client = socket.create_connection(("127.0.0.1", row["port"]), timeout=2)
+                        break
+                    except ConnectionRefusedError:
+                        time.sleep(0.05)
+                else:
+                    self.fail("Xray did not start")
+                stack.enter_context(client)
+                client.sendall(b"\x05\x01\x00")
+                self.assertEqual(exact(client, 2), b"\x05\x00")
+                address, port = listener.getsockname()[:2]
+                kind = 1 if listener.family == socket.AF_INET else 4
+                client.sendall(bytes([5, 1, 0, kind]) + socket.inet_pton(listener.family, address)
+                               + port.to_bytes(2, "big") + b"test")
+                return client
+
+            for row in rows[:2]:
+                connect(row, target)
+                peer, address = target.accept()
+                with peer:
+                    self.assertEqual(address[0], row["local_ip"])
+                    self.assertEqual(exact(peer, 4), b"test")
+            for row, listener in [(rows[2], target), (rows[0], v6)]:
+                connect(row, listener)
+                with self.assertRaises(socket.timeout):
+                    listener.accept()

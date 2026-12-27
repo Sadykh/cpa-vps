@@ -190,7 +190,11 @@ def main(command):
         failed = []
         for name, port in ports.items():
             try:
-                print(name, exit_ip(port), flush=True)
+                actual = str(exit_ip(port))
+                expected = params.get("expected", {}).get(name)
+                print(name, "получен", actual, "ожидался " + expected if expected else "", flush=True)
+                if expected and expected != actual:
+                    failed.append(name)
             except (OSError, ValueError, http.client.HTTPException):
                 failed.append(name)
         require(not failed, "Ошибка проверки: " + ", ".join(failed))

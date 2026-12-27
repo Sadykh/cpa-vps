@@ -75,7 +75,21 @@ def preview(cfg, rows):
         print("Нода ожидает проверки A2 на стенде. Установка пока отключена.")
 
 
+def warn_ports(rows):
+    path = ETC / "xray.json"
+    if not path.is_file() or path.is_symlink():
+        return
+    entries = json.loads(path.read_text()).get("inbounds", [])
+    current = {row["name"]: row["port"] for row in rows}
+    for entry in entries:
+        name = entry["tag"].removeprefix("local-")
+        port = entry["port"]
+        if current.get(name) != port and type(port) is int:
+            print(f"Внимание! Порт {port} удалён или переназначен. Проверьте прокси аккаунтов и панели.")
+
+
 def plan(cfg, rows):
+    warn_ports(rows)
     print("Режим:", cfg["DEPLOY_MODE"])
     print("TCP:", ", ".join(f"{p} → {owner}" for p, owner in sorted(preflight.expected(cfg, rows).items())))
     if cfg["PANEL_DOMAIN"]:
@@ -225,12 +239,15 @@ def verify(cfg, rows, command="verify"):
         require(path.is_file() and path.read_text() == value, f"Изменён {path.name}. Выполните deploy")
     if "nginx" in items:
         tls.verify(cfg)
-    params = {"ports": {r["name"]: r["port"] for r in rows}}
+    params = {"ports": {r["name"]: r["port"] for r in rows},
+              "expected": {r["name"]: r["local_ip"] for r in rows if "local_ip" in r}}
     if command != "exits":
         params.update(role=cfg["PANEL"], management=host.key("management.key"),
                       target=urls(rows).get(cfg["CPA_PROXY"], "") if cfg["CPA_PROXY"] else None)
     compose("exec", "-T", "cpa", "python3", "/opt/checks.py", command, input=json.dumps(params))
-    if command != "exits":
+    if command == "exits":
+        print("Проверены выходы SOCKS5. Маршрут отдельного аккаунта проверяйте у получателя.")
+    else:
         panel_health = "/management.html" if cfg["PANEL"] == "management" else "/api/healthz"
         for port, route, expected in [(8317, "/v1/models", 401), (18317, panel_health, 200)]:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)

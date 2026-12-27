@@ -174,3 +174,30 @@ class Ingress(unittest.TestCase):
                 tls.renew(config(API_DOMAIN="api.test"))
             self.assertEqual(crt.read_text(), "before")
             self.assertEqual(reload_nginx.call_count, 2)
+
+
+class FixedSource(unittest.TestCase):
+    def test_render_and_inventory(self):
+        data = s.xray(ROWS)
+        self.assertEqual(data["outbounds"][0]["protocol"], "blackhole")
+        for idx, row in enumerate(ROWS[:2], 1):
+            self.assertEqual(data["outbounds"][idx]["sendThrough"], row["local_ip"])
+            self.assertEqual(data["outbounds"][idx]["protocol"], "freedom")
+        self.assertEqual(data["outbounds"][3]["protocol"], "socks")
+        self.assertEqual(len(preflight.address_errors(config(), ROWS, set())), 2)
+        self.assertEqual(s.urls(ROWS), s.urls(list(reversed(ROWS))))
+        self.assertFalse(any(i["settings"]["udp"] for i in data["inbounds"]))
+
+    def test_mismatch_and_warning(self):
+        import checks
+        params = dict(ports={"ip1": 10801}, expected={"ip1": "203.0.113.1"})
+        with patch("checks.json.load", return_value=params), patch("checks.socks_ready", return_value=True), \
+                patch("checks.exit_ip", return_value="203.0.113.2"), patch("builtins.print"):
+            with self.assertRaisesRegex(ValueError, "ip1"):
+                checks.main("exits")
+        with tempfile.TemporaryDirectory() as work, patch("deploy.ETC", Path(work)), patch("builtins.print") as log:
+            (Path(work) / "xray.json").write_text(json.dumps(s.xray(ROWS)))
+            deploy.warn_ports(ROWS)
+            log.assert_not_called()
+            deploy.warn_ports(ROWS[1:])
+            self.assertIn("10801", log.call_args.args[0])
