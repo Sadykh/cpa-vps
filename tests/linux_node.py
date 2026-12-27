@@ -47,6 +47,8 @@ REMNA_PANEL_IP=192.0.2.1
     container = docker("run", "-d", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
                        "--user", f"{os.geteuid()}:{os.getegid()}", "--tmpfs", "/tmp:mode=1777",
                        "--tmpfs", f"/run/proxy:uid={os.geteuid()},mode=0700",
+                       "--tmpfs", f"/run/xray:uid={os.geteuid()},mode=0700",
+                       "--tmpfs", f"/run/stub:uid={os.geteuid()},mode=0700",
                        "-v", f"{d}:/etc/cvps:ro", "--entrypoint", "nginx", pins["nginx"],
                        "-c", "/etc/cvps/nginx.conf", "-g", "daemon off;")
     try:
@@ -59,15 +61,17 @@ REMNA_PANEL_IP=192.0.2.1
         ident, short = str(uuid.uuid4()), secrets.token_hex(8)
         server = json.loads((ROOT / "examples/remnawave/profile.json").read_text())
         inbound = server["inbounds"][0]
-        inbound["settings"]["clients"] = [{"id": ident}]
+        # This one-container diagnostic uses the Nginx side of the bind mount.
+        assert inbound["listen"] == "/run/proxy/xray.sock,0660"
+        inbound["listen"] = "/run/xray/xray.sock,0660"
+        inbound["settings"]["clients"] = [{"id": ident, "flow": "xtls-rprx-vision"}]
         inbound["streamSettings"]["realitySettings"].update(privateKey=keys["PrivateKey"], shortIds=[short])
         server["routing"]["rules"][0]["ip"] = ["127.0.0.1/32"]
         # Only the disposable namespace uses loopback instead of the VPS public address.
-        server["outbounds"][1]["settings"] = {"finalRules": [
-            {"action": "allow", "ip": ["127.0.0.1/32"], "network": "tcp", "port": "443"},
-            {"action": "block", "network": "tcp,udp"}]}
+        server["outbounds"][1]["settings"]["finalRules"][0]["ip"] = ["127.0.0.1/32"]
         client = settings.xray([{"name": "local", "port": 10801, "outbound": {
-            "protocol": "vless", "settings": {"address": "127.0.0.1", "port": 443, "id": ident, "encryption": "none"},
+            "protocol": "vless", "settings": {"address": "127.0.0.1", "port": 443, "id": ident,
+                                               "encryption": "none", "flow": "xtls-rprx-vision"},
             "streamSettings": {"network": "raw", "security": "reality", "realitySettings": {
                 "serverName": "node.example.org", "fingerprint": "chrome",
                 "password": keys["Password (PublicKey)"], "shortId": short}}}}])
@@ -78,7 +82,7 @@ REMNA_PANEL_IP=192.0.2.1
             docker("exec", "-d", container, "sh", "-ec",
                    f"echo $$ >/tmp/{name}.pid; exec {binary} run -config {file} >/tmp/{name}.log 2>&1")
         time.sleep(1)
-        run("test", "-S", "/run/proxy/xray.sock")
+        assert run("stat", "-c", "%a", "/run/xray/xray.sock") == "660"
 
         def fetch(name, path, *args):
             return run("curl", "-qksS", "--max-time", "8", "--resolve", name + ":443:127.0.0.1",

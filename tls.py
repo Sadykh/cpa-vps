@@ -33,6 +33,7 @@ def command(image, path, *, bootstrap=False):
             "--read-only", "--cap-drop", "ALL", "--cap-add", "NET_BIND_SERVICE", "--cap-add", "SETUID", "--cap-add", "SETGID",
             "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:mode=1777",
             "--tmpfs", f"/run/proxy:uid={host.UID},gid={host.GID},mode=0700",
+            "--tmpfs", f"/run/stub:uid={host.UID},gid={host.GID},mode=0700",
             "-v", f"{path}:/etc/cvps:ro", "-v", f"{WEB}:/var/www/acme:ro", "--entrypoint", "/usr/bin/setpriv"]
     if bootstrap:
         args.append("-d")

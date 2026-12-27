@@ -71,7 +71,8 @@ def stream(names):
         default unix:/run/proxy/reject.sock;
 """
     for name, role in names.items():
-        result += f"        {name} unix:/run/proxy/{role}.sock;\n"
+        directory = "xray" if role == "xray" else "proxy"
+        result += f"        {name} unix:/run/{directory}/{role}.sock;\n"
     return result + """    }
     server {
         listen 443;
@@ -135,11 +136,11 @@ def nginx(cfg, bootstrap=False):
     result += "".join(f"        {name} 1;\n" for name in names) + "    }\n"
     if not bootstrap:
         for name, role in names.items():
-            sock = "stub" if role == "xray" else role
+            sock = "stub/stub" if role == "xray" else "proxy/" + role
             escaped = name.replace(".", r"\.")
             result += f"""
     server {{
-        listen unix:/run/proxy/{sock}.sock ssl proxy_protocol;
+        listen unix:/run/{sock}.sock ssl proxy_protocol;
         set_real_ip_from unix:;
         real_ip_header proxy_protocol;
         server_name {name};

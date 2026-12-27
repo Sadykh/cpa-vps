@@ -2,7 +2,7 @@
   "log": {"loglevel": "warning", "access": "none"},
   "inbounds": [{
     "tag": "VLESS_REALITY",
-    "listen": "/run/proxy/xray.sock",
+    "listen": "/run/proxy/xray.sock,0660",
     "protocol": "vless",
     "settings": {"clients": [], "decryption": "none"},
     "streamSettings": {
@@ -10,7 +10,7 @@
       "rawSettings": {"acceptProxyProtocol": true},
       "security": "reality",
       "realitySettings": {
-        "target": "/run/proxy/stub.sock",
+        "target": "/run/stub/stub.sock",
         "xver": 1,
         "serverNames": ["node.example.org"],
         "privateKey": "REPLACE_IN_PANEL",
@@ -20,7 +20,12 @@
   }],
   "outbounds": [
     {"tag": "block", "protocol": "blackhole"},
-    {"tag": "api", "protocol": "freedom"}
+    {"tag": "api", "protocol": "freedom", "settings": {
+      "finalRules": [
+        {"action": "allow", "ip": ["203.0.113.10/32"], "network": "tcp", "port": "443"},
+        {"action": "block", "network": "tcp,udp"}
+      ]
+    }}
   ],
   "routing": {
     "rules": [
